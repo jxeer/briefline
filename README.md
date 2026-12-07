@@ -58,9 +58,29 @@ Locally, nothing needs to be configured: the app creates `./data/briefline.sqlit
 | `npm run build`    | Build the React frontend into `dist/`.                     |
 | `npm start`        | Run the production server (`NODE_ENV=production tsx server.ts`); serve `dist/`. |
 | `npm run lint`     | TypeScript typecheck (`tsc --noEmit`).                    |
-| `npm test`         | Run unit + integration tests (`tests/*.test.ts`).         |
+| `npm test`         | Run the whole suite — backend API/integration tests plus front-end component tests. |
 | `npm run test:watch` | Re-run tests on file changes.                           |
 | `npm run clean`    | Remove `dist/` and `server.js`.                           |
+
+### Tests
+
+The suite runs on Node's built-in test runner — no separate test framework.
+
+| Path | What it covers |
+|---|---|
+| `tests/parser.test.ts` | The rule-based extractor: `@mentions`, `TODO:`, `Name will…`, due dates, priorities, directory matching. |
+| `tests/auth.test.ts` | Sign-up, login, session tokens, rate limiting. |
+| `tests/workspace.test.ts` | Multi-tenant scoping and cross-workspace isolation. |
+| `tests/profile.test.ts` | Profile, password change, account deletion. |
+| `tests/members.test.ts` | Members, roles and invites. |
+| `tests/phase-d.test.ts` | Avatars, audit log, scoped API tokens. |
+| `tests/oauth.test.ts` | The Google OAuth flow. |
+| `tests/persistence.test.ts` | That data actually survives a restart — the regression that silently lost every account in production. |
+| `tests/frontend/*.test.tsx` | The React components: workspace tabs, auth modal, invite redemption, landing page, and the app's session lifecycle. |
+
+Front-end tests render components in a `happy-dom` DOM. The component tree
+calls the API on mount, so `tests/frontend/setup.ts` installs a `fetch`
+interceptor; individual tests override it with `stubFetch(url, init)`.
 
 ## Environment variables
 
@@ -387,6 +407,7 @@ briefline/
 │   └── types.ts             # Mirror of server types
 ├── tests/                   # node:test suites (parser, auth, workspace, profile, members,
 │                            #   tokens, oauth, persistence)
+│   └── frontend/           # React component tests (happy-dom + testing-library)
 ├── .github/workflows/ci.yml # Lint + test on push/PR; live Gemini test if secret is set
 ├── Dockerfile               # Multi-stage production image
 ├── docker-compose.yml       # App + Mailpit for local SMTP testing

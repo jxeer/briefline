@@ -308,14 +308,61 @@ it removes a way for the build or the typecheck to fail later.
 
 Still open from the original P1 list, and from P2:
 
-- **No frontend tests.** `src/components/Workspace.tsx` is 3,517 lines and has
-  no coverage at all; the plan's Phase B.8 entry claims a "UI sanity test that
-  proves the Settings tab renders", and no such test exists.
 - **No automated coverage of the Slack delivery path** (`/api/deliver/slack`,
   `/api/deliver/slack-preview`, `/api/slack-channels`) — a headline feature with
   no tests.
 - `package.json` is still named `react-example`.
 - Both `bun.lock` and `package-lock.json` are committed; CI uses npm.
+
+## Phase 9 — Front-end tests (2026-12-07)
+
+PLAN's Phase B.8 entry claimed "a UI sanity test that proves the Settings tab
+renders". No such test existed — `src/components/Workspace.tsx` (3,517 lines),
+`src/App.tsx`, `src/components/AuthModal.tsx`, `src/components/InviteRedeem.tsx`
+and `src/components/LandingWebsite.tsx` had **zero** coverage. Phase 9 adds it.
+
+- [x] **9.1 A DOM test environment under `node --test`** — the project already
+      used the built-in test runner, so the front-end suite joins it rather
+      than introducing a second runner. `happy-dom` (rather than jsdom: faster,
+      smaller, and this suite only needs the DOM APIs React touches) plus
+      `@testing-library/react`, `@testing-library/dom` and
+      `@testing-library/user-event`, all as devDependencies.
+      `tests/frontend/setup.ts` registers the DOM on `globalThis` and installs
+      a `fetch` interceptor, because the component tree calls the API on mount
+      and there is no server in the test environment. Individual tests override
+      the interceptor with `stubFetch(url, init)`.
+- [x] **9.2 Workspace tabs (5 cases)** — `tests/frontend/workspace.test.tsx`.
+      This is the test PLAN B.8 promised: every one of the eight tabs is
+      present, the builder renders by default, clicking through each tab
+      renders the right panel, and the role gating holds — Members and Admins
+      see the Activity and API Tokens tabs, plain Members do not.
+- [x] **9.3 Auth modal (6 cases)** — `tests/frontend/auth-modal.test.tsx`.
+      The sign-up form asks for a name, a workspace name, an email and a
+      password; the sign-in form only asks for an email and a password; the
+      modal switches between the two; a server error is surfaced in an alert;
+      a successful sign-up hands the user and token back to the caller with the
+      right payload; and the "Continue with Google" button appears only when
+      `/api/auth/oauth/providers` reports Google as configured.
+- [x] **9.4 Invite redemption (5 cases)** — `tests/frontend/invite-redeem.test.tsx`.
+      A valid invite offers an Accept button, a signed-out visitor is asked to
+      sign in first, an expired invite is reported as expired and cannot be
+      accepted, an unknown token is reported as an invalid link, and accepting
+      reports the workspace id and role back to the caller.
+- [x] **9.5 Landing page (4 cases)** — `tests/frontend/landing.test.tsx`.
+      A signed-out visitor is offered sign-up and sign-in, a signed-in visitor
+      is offered the workspace instead, the sandbox parses notes and shows the
+      extracted items, and a sandbox failure is reported.
+- [x] **9.6 App shell / session lifecycle (5 cases)** — `tests/frontend/app.test.tsx`.
+      The session work from Phase 1 (P1.3) had no test either: a stored session
+      is restored and the workspace opened, a stored session whose token has
+      expired is discarded *and removed from localStorage*, the OAuth callback
+      signs the user in and persists the session, and an OAuth error is
+      reported instead of failing silently.
+- [x] **9.7 Wired into CI** — `npm test` now runs 127 cases (102 backend + 25
+      front-end). Verified from a clean `npm ci`, which is what the GitHub
+      Actions workflow runs.
+
+Total: **127/127 pass**, `npm run lint` clean.
 
 ## Phase 8 — Production credentials + the Gemini model fix (2026-12-07)
 
