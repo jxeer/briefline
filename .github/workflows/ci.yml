@@ -5,6 +5,16 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  # Allows a run to be started by hand — useful for verifying a fix without
+  # pushing a commit, and for re-running after an account-level Actions
+  # problem (a billing lock, a spending limit) has been resolved.
+  workflow_dispatch:
+
+# Cancel a superseded run when a new commit lands. Saves Actions minutes
+# when several commits are pushed in quick succession.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   test:
@@ -33,8 +43,12 @@ jobs:
       # Live Gemini parser integration test — only runs when a key is
       # present in the repo secrets. Without one, the rules-mode path is
       # still fully covered by the unit tests in tests/parser.test.ts.
+      #
+      # The condition reads `secrets`, not `env`: a step's own `env` block
+      # is applied after the `if` is evaluated, so `env.GEMINI_API_KEY` is
+      # always empty here and the step never ran, even with the secret set.
       - name: Live AI parser smoke test
-        if: ${{ env.GEMINI_API_KEY != '' }}
+        if: ${{ secrets.GEMINI_API_KEY != '' }}
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: node --import tsx --test tests/parser-gemini.test.ts || echo 'live gemini test skipped or failed'

@@ -364,6 +364,36 @@ and `src/components/LandingWebsite.tsx` had **zero** coverage. Phase 9 adds it.
 
 Total: **127/127 pass**, `npm run lint` clean.
 
+### 9.8 GitHub Actions has never actually run
+
+While wiring the front-end suite into CI, the CI runs were checked and found
+to have been failing **on every commit since the workflow was added** — all 10
+runs, including the ones from before this session's work.
+
+The check-run annotation gives the reason:
+
+> The job was not started because your account is locked due to a billing issue.
+
+So no CI job has ever executed a single step: the jobs fail at dispatch with
+no runner and no steps, in about two seconds. This is an account-level GitHub
+problem, not a code or workflow problem — the same commit passes 127/127 and a
+clean lint from a fresh `git clone` of `main`.
+
+While investigating, two real defects in the workflow were fixed anyway:
+
+- The live Gemini step's condition read `if: ${{ env.GEMINI_API_KEY != '' }}`.
+  A step's own `env` block is applied *after* its `if` is evaluated, so that
+  expression was always empty and the step never ran, even with the secret
+  configured. It now reads `secrets.GEMINI_API_KEY`, which is available at
+  condition-evaluation time.
+- Added a `workflow_dispatch` trigger so a run can be started by hand, and a
+  `concurrency` group so a superseded run is cancelled instead of burning
+  Actions minutes.
+
+The account lock itself can only be resolved outside the repository, at
+<https://github.com/settings/billing> (payment method, spending limit, or an
+overdue invoice on any GitHub product).
+
 ## Phase 8 — Production credentials + the Gemini model fix (2026-12-07)
 
 The user supplied the remaining production credentials. Setting them surfaced a
