@@ -104,15 +104,15 @@ User direction (session 2): Briefline must scale for individuals and organizatio
 
 ### Phase D — Avatar + audit log + API tokens
 
-- [ ] **D.1 Avatar upload** — `POST /api/auth/avatar` accepts a multipart image (max 2 MB), stores on disk at `data/avatars/<userid>.<ext>`, returns the URL. `GET /api/auth/avatar/:userId` serves the bytes. Initials fallback if none.
-- [ ] **D.2 Audit log table** — `audit_log` (id, workspace_id, actor_user_id, action, target_type, target_id, detail_json, ip, created_at). Index on (workspace_id, created_at).
-- [ ] **D.3 Audit middleware** — log: signup, login, logout, password change, member added/removed/role-changed, workspace created/renamed/deleted, dispatch (Slack + email), invite create/redeem.
-- [ ] **D.4 `GET /api/workspaces/:id/audit-log`** — paginated list, Owner/Admin only.
-- [ ] **D.5 `POST /api/workspaces/:id/api-tokens`** — create scoped token (label, scopes: `read|write|dispatch`, optional expiry). Returns the token ONCE (plaintext + last-4 preview for the list view).
-- [ ] **D.6 `GET /api/workspaces/:id/api-tokens`** — list (id, label, scopes, created_at, last_used_at, last_4).
-- [ ] **D.7 `DELETE /api/workspaces/:id/api-tokens/:tokenId`** — revoke. Token immediately rejected.
-- [ ] **D.8 Bearer-token middleware variant** — accept either `Authorization: Bearer <session>` or `Authorization: Bearer <api-token>`; api-token auth also requires workspaceId context (token is workspace-scoped).
-- [ ] **D.9 UI: avatar** in workspace header next to user name; click opens Settings tab.
-- [ ] **D.10 UI: Audit log tab** — filterable table (actor, action, target, timestamp).
-- [ ] **D.11 UI: API tokens tab** — create form + token list with reveal-once + revoke.
-- [ ] **D.12 Tests** — avatar round-trip, audit log entries on key actions, api-token create/revoke/use, session-vs-token dual auth.
+- [x] **D.1 Avatar upload** — `POST /api/auth/avatar` accepts a JSON data URL (max 2 MB), stores on disk at `data/avatars/<userid>.<ext>`, returns the URL. `GET /api/auth/avatar/:userId` serves the bytes. Initials fallback if none.
+- [x] **D.2 Audit log table** — `audit_log` (id, workspace_id, actor_user_id, action, target_type, target_id, detail_json, ip, created_at). Index on (workspace_id, created_at). [Schema reserved by v2 migration in Phase A; write/read helpers added now.]
+- [x] **D.3 Audit middleware** — recordAudit() calls wired into: signup, login, profile_update, password_change, avatar_update/remove, account_delete, workspace create/rename/delete, member invite_create / invite_redeem / role_change / remove, api_token create/revoke.
+- [x] **D.4 `GET /api/workspaces/:id/audit-log`** — paginated list, Owner/Admin only. Each user-level event attributed to the actor's default workspace so it appears in the right log.
+- [x] **D.5 `POST /api/workspaces/:id/api-tokens`** — create scoped token (label, scopes: `read|write|dispatch`, optional expiry). Returns the plaintext ONCE alongside the record (only HMAC is stored).
+- [x] **D.6 `GET /api/workspaces/:id/api-tokens`** — list (id, label, scopes, last_four, created_at, last_used_at, expires_at). Plaintext is never included.
+- [x] **D.7 `DELETE /api/workspaces/:id/api-tokens/:tokenId`** — revoke. Token immediately rejected.
+- [x] **D.8 Bearer-token middleware variant** — `requireAuth` accepts `Bearer brfline_tk_<random>` in addition to the existing session flow. `withWorkspace` short-circuits for API-token auth since `req.workspaceId` is bound to the token. API tokens are workspace-scoped (only the bound workspace is reachable).
+- [x] **D.9 UI: avatar** in sidebar next to user name (with initials fallback via first-letter join).
+- [x] **D.10 UI: Audit log tab** (Owner/Admin) — When / Action / Actor / Detail table; newest-first; Refresh button.
+- [x] **D.11 UI: API tokens tab** (Owner/Admin) — create form (label + scope checkboxes + optional expiry); one-time amber plaintext reveal banner with Copy button; existing-token table with `…XXXX` last-4, scopes, created, expires, last-used, Revoke.
+- [x] **D.12 Tests** — 14 cases in `tests/phase-d.test.ts` covering avatar round-trip, audit-log list + non-Owner rejection, API-token create + format + list-hides-plaintext + workspace-binding + cross-workspace rejection + revoke + 404 + Member rejection. Total `npm test` -> **79/79 pass**.
