@@ -34,6 +34,13 @@ import {
   isServerEmailConfigured,
   validateSlackWebhookUrl,
 } from './server/delivery.ts';
+import { rateLimit } from './server/ratelimit.ts';
+
+// Per-IP rate-limit budgets. Tight on auth to deter credential stuffing and
+// account-enumeration; generous on parse so a heavy meeting flow stays smooth.
+const SIGNUP_LIMIT = rateLimit({ windowMs: 60 * 60 * 1000, max: 5, label: 'signup' });
+const LOGIN_LIMIT = rateLimit({ windowMs: 15 * 60 * 1000, max: 10, label: 'login' });
+const PARSE_LIMIT = rateLimit({ windowMs: 60 * 1000, max: 60, label: 'parse' });
 
 interface AuthedRequest extends Request {
   authUser?: StoredUser;
@@ -83,7 +90,7 @@ async function startServer() {
   });
 
   // Auth routes
-  app.post('/api/auth/signup', (req, res) => {
+  app.post('/api/auth/signup', SIGNUP_LIMIT, (req, res) => {
     const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
     const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
     const password = typeof req.body?.password === 'string' ? req.body.password : '';
@@ -114,7 +121,7 @@ async function startServer() {
     res.status(201).json({ user, token });
   });
 
-  app.post('/api/auth/login', (req, res) => {
+  app.post('/api/auth/login', LOGIN_LIMIT, (req, res) => {
     const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
     const password = typeof req.body?.password === 'string' ? req.body.password : '';
 
@@ -141,7 +148,7 @@ async function startServer() {
   });
 
   // Authenticated parsing route (supports 'ai' via Gemini or 'rules' deterministic parser)
-  app.post('/api/parse-notes', requireAuth, async (req: AuthedRequest, res) => {
+  app.post('/api/parse-notes', requireAuth, PARSE_LIMIT, async (req: AuthedRequest, res) => {
     const notes = typeof req.body?.notes === 'string' ? req.body.notes.slice(0, 30000) : '';
     const meetingTitle = typeof req.body?.title === 'string' ? req.body.title.slice(0, 140) : '';
     const mode = req.body?.mode === 'rules' ? 'rules' : 'ai';

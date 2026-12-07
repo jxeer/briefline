@@ -188,7 +188,7 @@ export async function parseNotesWithGemini(
   const apiKey = process.env.GEMINI_API_KEY?.trim();
   if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
     throw new Error(
-      'GEMINI_API_KEY is not configured in Settings > Secrets. Add a Gemini API key or switch to the Rule-Based Parser.'
+      'GEMINI_API_KEY is not set on the server. Add a Gemini API key as an environment variable on the deployment that hosts Briefline, or switch to the Rule-Based Parser.'
     );
   }
 

@@ -1795,7 +1795,7 @@ export function Workspace({
                 <p className="text-xs text-neutral-600 leading-relaxed">
                   {emailServerConfig.configured
                     ? `Server-side email sending is active via ${emailServerConfig.provider.toUpperCase()}.`
-                    : 'No external SMTP or Resend key is configured in environment secrets, so Briefline generates individualized mailto: links and RFC-2822 .eml files you can send directly from your mail client. Configure SMTP_HOST / SMTP_USER / SMTP_PASS or RESEND_API_KEY in Settings > Secrets for direct one-click server sending.'}
+                    : 'No SMTP or Resend credentials are set on the server, so Briefline generates individualized mailto: links and RFC-2822 .eml files you can send directly from your mail client. To enable direct one-click server sending, set SMTP_HOST / SMTP_USER / SMTP_PASS or RESEND_API_KEY as environment variables on the deployment that hosts Briefline.'}
                 </p>
               </section>
 
