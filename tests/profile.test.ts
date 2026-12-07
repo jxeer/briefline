@@ -15,7 +15,7 @@ let server: Server | null = null;
 
 test.before(async () => {
   process.env.NODE_ENV = 'production';
-  setDatabase(openDatabase(':memory:'));
+  await setDatabase(openDatabase(':memory:'));
   __resetRateLimiterForTesting();
   const app = await createApp();
   await new Promise<void>((resolve) => {

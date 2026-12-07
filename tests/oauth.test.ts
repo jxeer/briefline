@@ -27,7 +27,7 @@ test.before(async () => {
   delete process.env.GOOGLE_CLIENT_ID;
   delete process.env.GOOGLE_CLIENT_SECRET;
   delete process.env.GOOGLE_REDIRECT_URI;
-  setDatabase(openDatabase(':memory:'));
+  await setDatabase(openDatabase(':memory:'));
   __resetRateLimiterForTesting();
   const app = await createApp();
   await new Promise<void>((resolve) => {

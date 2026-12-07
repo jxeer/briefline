@@ -1,21 +1,25 @@
 import 'dotenv/config';
+import { ready } from '../server/db.ts';
 import { createAvatarStorage } from '../server/blob.ts';
 import { createApp } from '../server.ts';
 
 // Vercel serverless entry point. `createApp` returns the configured
 // Express app; we adapt it to Vercel's `(req, res) => Promise<void>`
-// signature. Cold-start cost: a single Express app instance per
-// invocation, with the avatar-storage backend chosen at boot.
+// signature. Cold-start cost: one migration pass + one Express app
+// instance per cold start.
 
 let appPromise: Promise<Awaited<ReturnType<typeof createApp>>> | null = null;
 
 async function getApp() {
   if (!appPromise) {
     appPromise = (async () => {
+      // Wait for any pending migrations on the singleton before serving.
+      // This is the line that fixes the cold-start race where the first
+      // request would otherwise hit the database before the schema exists.
+      await ready();
       const storage = await createAvatarStorage();
-      // createApp() picks up the storage on first request via
-      // server/blob.ts getAvatarStorage(). We pre-set it here so the
-      // very first request doesn't pay the storage initialization cost.
+      // Pre-set the storage so the very first request doesn't pay the
+      // lazy-init cost inside server/blob.ts.
       const { setAvatarStorage } = await import('../server/blob.ts');
       setAvatarStorage(storage);
       return createApp();

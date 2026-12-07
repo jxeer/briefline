@@ -4,6 +4,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { createServer as createViteServer } from 'vite';
+import { ready } from './server/db.ts';
+import { createAvatarStorage, getAvatarStorage, setAvatarStorage } from './server/blob.ts';
 import {
   addAttendee,
   addDeliveryLog,
@@ -55,7 +57,6 @@ import {
   type Role,
   type StoredUser,
 } from './server/store.ts';
-import { createAvatarStorage, getAvatarStorage } from './server/blob.ts';
 import { parseNotesRuleBased, parseNotesWithGemini } from './server/parser.ts';
 import {
   buildSlackBlocks,
@@ -218,6 +219,13 @@ function requireScope(...required: ApiTokenScope[]) {
 }
 
 async function startServer(): Promise<Express> {
+  // Block until the DB is migrated. Without this the very first request
+  // races against the background migration task and hits "no such table"
+  // errors. Cheap for subsequent starts (the ready() promise resolves
+  // immediately after the first call).
+  await ready();
+  setAvatarStorage(await createAvatarStorage());
+
   const app = express();
   app.use(express.json({ limit: '1mb' }));
 

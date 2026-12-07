@@ -237,33 +237,62 @@ async function applyMigrations(database: Client): Promise<void> {
 }
 
 /** Open a database client. Pass `:memory:` for tests. */
-export function openDatabase(url: string = resolveDatabaseUrl()): Client {
+export async function openDatabase(url: string = resolveDatabaseUrl()): Promise<Client> {
   const authToken = process.env.TURSO_AUTH_TOKEN?.trim();
   const database = createClient(
     authToken ? { url, authToken } : { url }
   );
-  // Run migrations asynchronously — callers await getDb() or call
-  // ensureMigrations() before using the database. We deliberately do
-  // NOT block here because in serverless this is called at module load
-  // and a top-level await would slow every cold start.
-  void applyMigrations(database).catch((err) => {
-    console.error('Migration failed:', err);
-  });
+  // Run migrations up front. openDatabase is async on purpose so the
+  // serverless entry point can `await openDatabase()` before serving
+  // any request — preventing the race where the first request hits the
+  // database before the schema exists.
+  await applyMigrations(database);
   return database;
 }
 
 /**
- * Lazy singleton. First call opens the database and kicks off
- * migrations in the background. Tests override with setDatabase().
+ * Lazy singleton. First call opens the database client (no migrations).
+ * Returns the underlying client synchronously for fast access in
+ * already-initialised processes. Call `ready()` once on cold start to
+ * apply the migrations before any request is served.
  */
 export function getDb(): Client {
-  if (!_db) _db = openDatabase();
+  if (!_db) {
+    const authToken = process.env.TURSO_AUTH_TOKEN?.trim();
+    _db = createClient(
+      authToken ? { url: resolveDatabaseUrl(), authToken } : { url: resolveDatabaseUrl() }
+    );
+  }
   return _db;
 }
 
-/** Override the singleton — used by tests. */
-export function setDatabase(database: Client | null): void {
-  _db = database;
+/**
+ * Returns a promise that resolves once the singleton's migrations
+ * have finished. On first call, this is when the schema is fully
+ * ready; on subsequent calls it resolves immediately. Call this from
+ * the serverless entry point so the first request always lands on a
+ * migrated database.
+ */
+let _ready: Promise<void> | null = null;
+
+export function ready(): Promise<void> {
+  if (!_ready) {
+    _ready = (async () => {
+      const database = getDb();
+      await applyMigrations(database);
+    })();
+  }
+  return _ready;
+}
+
+/** Override the singleton — used by tests. Accepts a sync Client, a
+ *  Promise<Client>, or null. The promise form lets tests await
+ *  openDatabase() (which is now async to support serverless migrations). */
+export async function setDatabase(
+  database: Client | Promise<Client> | null
+): Promise<void> {
+  _db = database instanceof Promise ? await database : database;
+  _ready = null;
 }
 
 /** Close the singleton — used by tests for clean teardown. */
@@ -276,12 +305,10 @@ export async function closeDb(): Promise<void> {
     }
     _db = null;
   }
+  _ready = null;
 }
 
 /** Awaits pending migrations on the singleton. Useful in tests. */
 export async function ensureMigrations(): Promise<void> {
-  if (!_db) _db = openDatabase();
-  // Re-run applyMigrations — it's a no-op once the schema_version table
-  // is up to date.
-  await applyMigrations(_db);
+  await ready();
 }

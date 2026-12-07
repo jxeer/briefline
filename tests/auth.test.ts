@@ -27,7 +27,7 @@ test.before(async () => {
   process.env.NODE_ENV = 'production';
   // Install an in-memory DB before any store function is called so the
   // singleton is in-memory for the entire suite.
-  setDatabase(openDatabase(':memory:'));
+  await setDatabase(openDatabase(':memory:'));
   __resetRateLimiterForTesting();
   const app = await createApp();
   await new Promise<void>((resolve) => {
