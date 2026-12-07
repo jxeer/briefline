@@ -231,6 +231,19 @@ ever selected it. Consequences:
       too: 12 consecutive bad logins return `401` for the first 10 and `429` +
       `Retry-After` for the rest (previously all 12 returned `401`). `npm test`
       -> **102/102 pass**, `npm run lint` clean.
+- [x] **6.10a Cold-start proof** — the probe account created *before* the
+      redeploy was verified after two further deployments and ~40 minutes of
+      idle time (several function cold starts):
+      - `POST /api/auth/login` -> **200** with a fresh session token, and the
+        returned `createdAt` is still `2026-12-07T03:18:47.056Z` — the account
+        predates every redeploy.
+      - The session token issued at signup still validates -> **200** from
+        `/api/auth/me`, which also proves `SESSION_SECRET` is now stable across
+        instance recycles (before the fix every recycle rotated the secret and
+        invalidated every session).
+
+      For the record, the same probe **before** the fix returned
+      `401 {"error":"Account not found."}` after the same idle period.
 - [x] **6.11 `tsx` is a production dependency** — `npm start` runs
       `NODE_ENV=production tsx server.ts`, but `tsx` was only a devDependency.
       The Docker runtime image survived `npm prune --omit=dev` only because
