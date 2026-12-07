@@ -51,9 +51,9 @@ The first time you sign up a new account, Briefline seeds your workspace with th
 
 | Command            | What it does                                              |
 |--------------------|-----------------------------------------------------------|
-| `npm run dev`      | Start the dev server (Vite middleware + tsx server).      |
+| `npm run dev`      | Start the dev server (`tsx dev.ts` — Vite middleware + Express API). |
 | `npm run build`    | Build the React frontend into `dist/`.                     |
-| `npm run start`    | Run the production server (`NODE_ENV=production tsx server.ts`); serve `dist/`. |
+| `npm start`        | Run the production server (`NODE_ENV=production tsx server.ts`); serve `dist/`. |
 | `npm run lint`     | TypeScript typecheck (`tsc --noEmit`).                    |
 | `npm test`         | Run unit + integration tests (`tests/*.test.ts`).         |
 | `npm run test:watch` | Re-run tests on file changes.                           |
@@ -137,17 +137,36 @@ matches your platform; the codebase supports both out of the box.
 4. **Deploy to Vercel** —
    ```bash
    npm install -g vercel
-   vercel link
-   vercel env add TURSO_DATABASE_URL       # paste libsql://...
-   vercel env add TURSO_AUTH_TOKEN         # paste the token
-   vercel env add BLOB_READ_WRITE_TOKEN    # paste the Vercel Blob token
-   vercel env add UPSTASH_REDIS_REST_URL
-   vercel env add UPSTASH_REDIS_REST_TOKEN
-   vercel env add SESSION_SECRET           # $(openssl rand -hex 32)
-   vercel env add APP_URL                  # https://<project>.vercel.app
-   vercel --prod
+   vercel link --project <project>
+   vercel env add TURSO_DATABASE_URL --environment production,preview --sensitive   # paste libsql://...
+   vercel env add TURSO_AUTH_TOKEN   --environment production,preview --sensitive   # paste the token
+   vercel env add BLOB_READ_WRITE_TOKEN --environment production,preview            # paste the Vercel Blob token
+   vercel env add UPSTASH_REDIS_REST_URL   --environment production,preview
+   vercel env add UPSTASH_REDIS_REST_TOKEN --environment production,preview
+   vercel env add SESSION_SECRET --environment production,preview --sensitive      # $(openssl rand -hex 32)
+   vercel env add APP_URL        --environment production,preview                  # https://<project>.vercel.app
+   vercel deploy --prod
    ```
-   The included `vercel.json` configures `api/index.ts` as the function entry point and rewrites everything else to the built `dist/` SPA.
+   The included `vercel.json` configures `api/index.ts` as the function entry point,
+   rewrites `/api/*` to it, and serves everything else from the built `dist/` SPA
+   (with an `index.html` fallback for client-side routes such as `/invite/:token`).
+
+   The schema is applied automatically: `api/index.ts` awaits `ready()` before the
+   first request is served, so the migrations run once on cold start against Turso.
+   To apply them ahead of the first deploy instead, run the same migration path
+   locally against the remote database — it is idempotent.
+
+   Two Vercel-specific gotchas, both fixed in this repo:
+
+   - **Do not set `functions.*.runtime` in `vercel.json`.** That field expects a
+     Community Runtime *npm package name with a version* (e.g. `@vercel/node@3.0.0`),
+     not `nodejs22.x`. Passing `nodejs22.x` fails the build with
+     `[invalid_function_runtime]`. Pin the Node version with the project setting
+     instead (`vercel project update <project> --node-version 22.x`).
+   - **Never import Vite from `server.ts`.** The builder traces the function's import
+     graph, so a Vite import drags rolldown's native bindings into the serverless
+     bundle, where the function dies with `Cannot find native binding`. The dev
+     server lives in `dev.ts` for exactly this reason.
 
 The OAuth callback URL is `${APP_URL}/api/auth/oauth/google/callback` — add it to your Google Cloud Console's Authorized redirect URIs.
 

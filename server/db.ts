@@ -1,4 +1,4 @@
-import { createClient, type Client } from '@libsql/client';
+import { createClient, type Client, type InStatement } from '@libsql/client';
 
 // ---------------------------------------------------------------------------
 // Database connection + schema migration.
@@ -221,18 +221,23 @@ async function applyMigrations(database: Client): Promise<void> {
     // Use batch + 'write' mode so the DDL plus the meta-table insert
     // commit atomically. Migrations are split on `;` so each statement
     // lands in its own batch element.
-    const statements: Array<{ sql: string; args?: unknown[] }> = sql
+    //
+    // Every element MUST carry an `args` array. The HTTP transport in
+    // @libsql/client calls Object.entries(stmt.args) on any statement that
+    // is not a bare string, so a missing `args` throws
+    // "Cannot convert undefined or null to object" against a remote
+    // database. The local sqlite3 transport tolerates the omission,
+    // which is why this only surfaced once Turso was wired up.
+    const statements: InStatement[] = sql
       .split(/;\s*\n/)
       .map((s) => s.trim())
       .filter((s) => s.length > 0)
-      .map((s) => ({ sql: s }));
+      .map((s) => ({ sql: s, args: [] }));
     statements.push({
       sql: 'INSERT INTO schema_version (version, applied_at) VALUES (?, ?)',
       args: [i + 1, now],
     });
-    // Cast to the libsql InStatement[] type — the args field is required
-    // by the type but optional in practice for statements with no params.
-    await database.batch(statements as Parameters<typeof database.batch>[0], 'write');
+    await database.batch(statements, 'write');
   }
 }
 

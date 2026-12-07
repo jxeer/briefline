@@ -10,3 +10,4 @@ data/
 # SQLite WAL/SHM files (live next to data/briefline.sqlite)
 *.sqlite-shm
 *.sqlite-wal
+.vercel

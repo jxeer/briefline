@@ -22,7 +22,9 @@ async function getApp() {
       // lazy-init cost inside server/blob.ts.
       const { setAvatarStorage } = await import('../server/blob.ts');
       setAvatarStorage(storage);
-      return createApp();
+      // serveStatic: false — Vercel serves the built client from its own
+      // CDN; the function bundle does not contain dist/.
+      return createApp({ serveStatic: false });
     })();
   }
   return appPromise;

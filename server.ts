@@ -3,7 +3,6 @@ import express, { type Express, type NextFunction, type Request, type Response }
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { createServer as createViteServer } from 'vite';
 import { ready } from './server/db.ts';
 import { createAvatarStorage, getAvatarStorage, setAvatarStorage } from './server/blob.ts';
 import {
@@ -218,7 +217,7 @@ function requireScope(...required: ApiTokenScope[]) {
   };
 }
 
-async function startServer(): Promise<Express> {
+async function startServer(options: CreateAppOptions = {}): Promise<Express> {
   // Block until the DB is migrated. Without this the very first request
   // races against the background migration task and hits "no such table"
   // errors. Cheap for subsequent starts (the ready() promise resolves
@@ -1104,15 +1103,12 @@ await saveMeeting(req.workspaceId!, { ...mtg, status: 'dispatched' });
     res.json({ logs:await listDeliveryLogs(req.workspaceId!) });
   });
 
-  // Serve Vite in dev or built dist/ in production
-  const isProd = process.env.NODE_ENV === 'production';
-  if (!isProd) {
-    const vite = await createViteServer({
-      server: { middlewareMode: true },
-      appType: 'spa',
-    });
-    app.use(vite.middlewares);
-  } else {
+  // Serve the built SPA (dist/) when running as a standalone server.
+  // The Vercel serverless entry passes serveStatic: false because
+  // Vercel serves the built client from its own CDN and the function
+  // bundle does not contain dist/. The dev server (dev.ts) mounts
+  // Vite's middleware instead of this block.
+  if (options.serveStatic) {
     const distDir = path.resolve(process.cwd(), 'dist');
     app.use(express.static(distDir));
     app.get('*', (_req, res) => {
@@ -1128,11 +1124,21 @@ await saveMeeting(req.workspaceId!, { ...mtg, status: 'dispatched' });
   return app;
 }
 
+/** Options for {@link createApp}. */
+export interface CreateAppOptions {
+  /**
+   * Mount the built SPA from ./dist. Enabled for the standalone
+   * production server; disabled for the Vercel serverless function
+   * (Vercel serves the client itself) and for tests.
+   */
+  serveStatic?: boolean;
+}
+
 // Build the Express app + wire routes without binding a port. Exported so
 // tests can run the same route handlers against an ephemeral port without
 // spawning a child process.
-export async function createApp(): Promise<Express> {
-  return startServer();
+export async function createApp(options: CreateAppOptions = {}): Promise<Express> {
+  return startServer(options);
 }
 
 // Only start listening when this file is the program entry point. When
@@ -1143,7 +1149,13 @@ const isMainModule =
   import.meta.url === pathToFileURL(process.argv[1]).href;
 
 if (isMainModule) {
-  startServer().then((app) => {
+  if (process.env.NODE_ENV !== 'production') {
+    // Dev mode lives in dev.ts so that the Vite toolchain is never
+    // traced into the serverless function bundle.
+    console.error('Dev server lives in dev.ts - run `npm run dev` instead.');
+    process.exit(1);
+  }
+  startServer({ serveStatic: true }).then((app) => {
     const PORT = Number(process.env.PORT || 3000);
     app.listen(PORT, '0.0.0.0', () => {
       console.log(`Briefline server listening on http://0.0.0.0:${PORT}`);

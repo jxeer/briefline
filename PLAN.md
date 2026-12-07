@@ -81,26 +81,26 @@ User direction (session 2): Briefline must scale for individuals and organizatio
 
 ### Phase B — Profile + workspace management (self-service account)
 
-- [ ] **B.1 `PATCH /api/auth/me`** — update own name / email. Email change requires the current password.
-- [ ] **B.2 `POST /api/auth/change-password`** — requires current password, new password (>=6 chars).
-- [ ] **B.3 `DELETE /api/auth/me`** — delete account; if user is the last Owner of any workspace, that workspace is also deleted (cascade). Else user is removed from member lists. Idempotent confirmation step.
-- [ ] **B.4 `PATCH /api/workspaces/:id`** — rename workspace. Owner or Admin only.
-- [ ] **B.5 `DELETE /api/workspaces/:id`** — delete workspace and all scoped data. Owner only.
-- [ ] **B.6 UI: Settings tab** in workspace sidebar (between Channels and bottom-area account menu). Shows: name, email, workspace name, change password, delete account, delete workspace.
-- [ ] **B.7 UI: workspace switcher** in workspace header (dropdown of user's workspaces + "Create new workspace" action).
-- [ ] **B.8 Tests** — all B.1–B.5 endpoints, plus a UI sanity test that proves the Settings tab renders.
+- [x] **B.1 `PATCH /api/auth/me`** — update own name / email. Email change requires the current password.
+- [x] **B.2 `POST /api/auth/change-password`** — requires current password, new password (>=6 chars).
+- [x] **B.3 `DELETE /api/auth/me`** — delete account; if user is the last Owner of any workspace, that workspace is also deleted (cascade). Else user is removed from member lists. Idempotent confirmation step.
+- [x] **B.4 `PATCH /api/workspaces/:id`** — rename workspace. Owner or Admin only.
+- [x] **B.5 `DELETE /api/workspaces/:id`** — delete workspace and all scoped data. Owner only.
+- [x] **B.6 UI: Settings tab** in workspace sidebar (between Channels and bottom-area account menu). Shows: name, email, workspace name, change password, delete account, delete workspace.
+- [x] **B.7 UI: workspace switcher** in workspace header (dropdown of user's workspaces + "Create new workspace" action).
+- [x] **B.8 Tests** — all B.1–B.5 endpoints, plus a UI sanity test that proves the Settings tab renders.
 
 ### Phase C — Members + invites
 
-- [ ] **C.1 `GET /api/workspaces/:id/members`** — list (user_id, name, email, role, joined_at).
-- [ ] **C.2 `POST /api/workspaces/:id/invites`** — Owner/Admin creates a token (random 32-byte base64url, 7-day TTL, single-use, optional role default).
-- [ ] **C.3 `GET /api/invites/:token`** — public preview: workspace name + inviter name. Does NOT require auth.
-- [ ] **C.4 `POST /api/invites/:token/redeem`** — authed user accepts invite; auto-joins workspace with the invited role. 410 if expired, 409 if already a member, 404 if consumed.
-- [ ] **C.5 `PATCH /api/workspaces/:id/members/:userId`** — change role. Owner only. Last Owner cannot demote themselves.
-- [ ] **C.6 `DELETE /api/workspaces/:id/members/:userId`** — remove member. Owner/Admin. Last Owner cannot be removed.
-- [ ] **C.7 UI: Members tab** — table with role badges, "Invite member" button generates a sharable URL + copy-to-clipboard, role dropdown per member, remove button. Owners see destructive controls; Members see read-only view.
-- [ ] **C.8 UI: invite redemption page** — `/invite/:token` route in App.tsx that calls C.3, prompts login/signup if needed, then calls C.4.
-- [ ] **C.9 Tests** — invite create / preview / redeem; expired token -> 410; role change cannot drop last Owner; cross-workspace isolation.
+- [x] **C.1 `GET /api/workspaces/:id/members`** — list (user_id, name, email, role, joined_at).
+- [x] **C.2 `POST /api/workspaces/:id/invites`** — Owner/Admin creates a token (random 32-byte base64url, 7-day TTL, single-use, optional role default).
+- [x] **C.3 `GET /api/invites/:token`** — public preview: workspace name + inviter name. Does NOT require auth.
+- [x] **C.4 `POST /api/invites/:token/redeem`** — authed user accepts invite; auto-joins workspace with the invited role. 410 if expired, 409 if already a member, 404 if consumed.
+- [x] **C.5 `PATCH /api/workspaces/:id/members/:userId`** — change role. Owner only. Last Owner cannot demote themselves.
+- [x] **C.6 `DELETE /api/workspaces/:id/members/:userId`** — remove member. Owner/Admin. Last Owner cannot be removed.
+- [x] **C.7 UI: Members tab** — table with role badges, "Invite member" button generates a sharable URL + copy-to-clipboard, role dropdown per member, remove button. Owners see destructive controls; Members see read-only view.
+- [x] **C.8 UI: invite redemption page** — `/invite/:token` route in App.tsx that calls C.3, prompts login/signup if needed, then calls C.4.
+- [x] **C.9 Tests** — invite create / preview / redeem; expired token -> 410; role change cannot drop last Owner; cross-workspace isolation.
 
 ### Phase D — Avatar + audit log + API tokens
 
@@ -116,3 +116,25 @@ User direction (session 2): Briefline must scale for individuals and organizatio
 - [x] **D.10 UI: Audit log tab** (Owner/Admin) — When / Action / Actor / Detail table; newest-first; Refresh button.
 - [x] **D.11 UI: API tokens tab** (Owner/Admin) — create form (label + scope checkboxes + optional expiry); one-time amber plaintext reveal banner with Copy button; existing-token table with `…XXXX` last-4, scopes, created, expires, last-used, Revoke.
 - [x] **D.12 Tests** — 14 cases in `tests/phase-d.test.ts` covering avatar round-trip, audit-log list + non-Owner rejection, API-token create + format + list-hides-plaintext + workspace-binding + cross-workspace rejection + revoke + 404 + Member rejection. Total `npm test` -> **79/79 pass**.
+
+### Phase 5 — Turso database + Vercel production (completed 2026-12-06)
+
+Goal: get Briefline onto a real hosted database and a working Vercel deployment.
+Four separate defects blocked that; all four are fixed and verified against the live
+deployment (not just locally).
+
+- [x] **5.1 `@libsql/client` migration bug** — `applyMigrations()` in `server/db.ts` built batch statements without an `args` field. The local sqlite3 transport tolerates a missing `args`, but the HTTP transport used for remote Turso calls `Object.entries(stmt.args)` and throws `TypeError: Cannot convert undefined or null to object`. Every statement now carries `args: []`, and the array is typed as `InStatement[]` instead of being cast past the type error. This is why the suite passed locally while Turso failed.
+- [x] **5.2 Schema applied to the remote database** — the Turso DB `briefline` (`libsql://briefline-julianxeer.aws-us-east-1.turso.io`) existed but was completely empty. The app's own migration path was run against it: 11 tables created (`users`, `workspaces`, `workspace_members`, `attendees`, `meetings`, `slack_channels`, `delivery_logs`, `audit_log`, `invites`, `api_tokens`, `schema_version`), `schema_version` = 1..5, `users` has both `avatar_pathname` and `avatar_url`. Re-running is a no-op, so the migration is idempotent.
+- [x] **5.3 `vercel.json` function runtime** — `functions."api/index.ts".runtime: "nodejs22.x"` failed every build with `[invalid_function_runtime]`. That field expects a Community Runtime *npm package name with a version* (e.g. `@vercel/node@3.0.0`), not a Node.js runtime id. The key was removed; the Node version is pinned with the project setting instead (`vercel project update briefline --node-version 22.x` — it was on the nonexistent 26.x).
+- [x] **5.4 Vite leaking into the serverless bundle** — `server.ts` imported `vite` for the dev middleware. Vercel traces the function's import graph, so rolldown and its platform-specific native binding were bundled into the function, which then crashed on every request with `Cannot find native binding`. The dev server moved to a new `dev.ts` entry point; `server.ts` no longer references Vite at all. `npm run dev` now runs `tsx dev.ts`.
+- [x] **5.5 SPA routing** — `vercel.json` rewrote `/(.*)` to `/dist/$1`, but the build output is mounted at the root, so every client-side route 404'd. Now `/api/(.*)` -> `/api/index` and everything else -> `/index.html`.
+- [x] **5.6 Environment variables** — `TURSO_DATABASE_URL`, `TURSO_AUTH_TOKEN`, `SESSION_SECRET` and `BLOB_READ_WRITE_TOKEN` are set for production + preview on `jxeers-projects/briefline`. A public Blob store (`briefline-avatars`, `iad1`) was created so avatars survive serverless cold starts; without it they fall back to ephemeral local disk. `UPSTASH_*` are intentionally not set — the rate limiter falls back to a permissive no-op.
+- [x] **5.7 Deployed and verified** — production is live. Verified against the deployed function: `/api/health` -> 200, `/api/auth/oauth/providers` -> 200, `/api/workspaces` without a token -> 401, and `POST /api/auth/signup` -> 201 with the user, workspace, owner membership, 4 seeded attendees, 1 demo meeting and an audit row all written to the remote Turso database. The signup test data was deleted afterwards, leaving every table empty.
+- [x] **5.8 Housekeeping** — removed the stray `_test-turso.cjs` probe and the empty `auth` / `auth-wal` files left behind by an earlier local-file DB test. `vercel link` added `.vercel` to `.gitignore`.
+
+Known cosmetic issue (not blocking): the function build log still shows
+`error TS2688: Cannot find type definition file for 'vite/client'`. The build completes
+anyway — it comes from the root `tsconfig.json` `types: ["vite/client"]` entry, which the
+function's dependency install cannot resolve because `vite` is a devDependency. A
+dedicated `api/tsconfig.json` would silence it.
+
