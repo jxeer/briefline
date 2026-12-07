@@ -34,6 +34,7 @@ import type {
   Priority,
   SlackChannel,
   User,
+  WorkspaceMember,
   WorkspaceMembership,
   WorkspaceRole,
 } from '../types';
@@ -51,7 +52,7 @@ interface WorkspaceProps {
   onUserUpdated: (next: User) => void;
 }
 
-type WorkspaceTab = 'builder' | 'meetings' | 'team' | 'channels' | 'settings';
+type WorkspaceTab = 'builder' | 'meetings' | 'team' | 'channels' | 'members' | 'settings';
 type DeliveryTab = 'email' | 'slack' | 'both';
 
 const PRESET_MEETINGS: Array<{ label: string; title: string; notes: string }> = [
@@ -104,6 +105,7 @@ export function Workspace({
   const [meetings, setMeetings] = useState<MeetingFollowUp[]>([]);
   const [slackChannels, setSlackChannels] = useState<SlackChannel[]>([]);
   const [deliveryLogs, setDeliveryLogs] = useState<DeliveryLog[]>([]);
+  const [members, setMembers] = useState<WorkspaceMember[]>([]);
   const [emailServerConfig, setEmailServerConfig] = useState<{
     configured: boolean;
     provider: 'resend' | 'smtp' | 'none';
@@ -202,6 +204,15 @@ export function Workspace({
   const [newWorkspaceError, setNewWorkspaceError] = useState('');
   const [workspaceMenuOpen, setWorkspaceMenuOpen] = useState(false);
 
+  // Members + invites state
+  const [inviteRoleChoice, setInviteRoleChoice] = useState<'admin' | 'member'>('member');
+  const [inviteUrl, setInviteUrl] = useState('');
+  const [inviteBusy, setInviteBusy] = useState(false);
+  const [inviteError, setInviteError] = useState('');
+  const [copiedInvite, setCopiedInvite] = useState(false);
+  const [memberBusyUserId, setMemberBusyUserId] = useState<string | null>(null);
+  const [memberActionError, setMemberActionError] = useState('');
+
   const activeWorkspace = workspaces.find((w) => w.id === activeWorkspaceId);
   const role: WorkspaceRole | null = activeWorkspace?.role ?? null;
   const canManageWorkspace = role === 'owner' || role === 'admin';
@@ -219,12 +230,13 @@ export function Workspace({
     setLoadingWorkspace(true);
     setGlobalError('');
     try {
-      const [meRes, attRes, mtgRes, slkRes, logRes] = await Promise.all([
+      const [meRes, attRes, mtgRes, slkRes, logRes, memRes] = await Promise.all([
         fetch('/api/auth/me', { headers: { Authorization: `Bearer ${token}` } }),
         fetch(wsUrl('/api/attendees'), { headers: { Authorization: `Bearer ${token}` } }),
         fetch(wsUrl('/api/meetings'), { headers: { Authorization: `Bearer ${token}` } }),
         fetch(wsUrl('/api/slack-channels'), { headers: { Authorization: `Bearer ${token}` } }),
         fetch(wsUrl('/api/delivery-logs'), { headers: { Authorization: `Bearer ${token}` } }),
+        fetch(wsUrl(`/api/workspaces/${activeWorkspaceId}/members`), { headers: { Authorization: `Bearer ${token}` } }),
       ]);
 
       if (meRes.status === 401) {
@@ -239,6 +251,7 @@ export function Workspace({
       const mtgData = (await mtgRes.json()) as { meetings?: MeetingFollowUp[] };
       const slkData = (await slkRes.json()) as { channels?: SlackChannel[] };
       const logData = (await logRes.json()) as { logs?: DeliveryLog[] };
+      const memData = (await memRes.json()) as { members?: WorkspaceMember[] };
 
       if (meData.emailConfig) setEmailServerConfig(meData.emailConfig);
       setAttendees(attData.attendees || []);
@@ -250,6 +263,7 @@ export function Workspace({
         setSelectedSlackId((prev) => prev || fetchedChannels[0].id);
       }
       setDeliveryLogs(logData.logs || []);
+      setMembers(memData.members || []);
 
       // If user arrived from landing sandbox with draft notes, keep them; otherwise load latest draft
       if (!initialDraftNotes && fetchedMeetings.length > 0) {
@@ -273,6 +287,31 @@ export function Workspace({
     void loadWorkspaceData();
   }, [loadWorkspaceData]);
 
+  // Re-fetch the members list every time the Owner opens the Members tab.
+  // Without this the Owner keeps seeing a stale list until they reload —
+  // they have no other signal that someone redeemed an invite in another
+  // tab.
+  useEffect(() => {
+    if (activeTab !== 'members') return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const r = await fetch(
+          wsUrl(`/api/workspaces/${activeWorkspaceId}/members`),
+          { headers: { Authorization: `Bearer ${token}` } }
+        );
+        if (cancelled || !r.ok) return;
+        const data = (await r.json()) as { members?: WorkspaceMember[] };
+        setMembers(data.members ?? []);
+      } catch {
+        // Network blip — keep the existing list; user can retry by switching tabs.
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [activeTab, activeWorkspaceId, token, wsUrl]);
+
   // When the user switches workspaces, wipe per-workspace state so we don't
   // briefly flash the previous workspace's data while the new fetch lands.
   useEffect(() => {
@@ -280,6 +319,7 @@ export function Workspace({
     setMeetings([]);
     setSlackChannels([]);
     setDeliveryLogs([]);
+    setMembers([]);
     setSelectedSlackId('');
     setActionItems([]);
     setSummary('');
@@ -723,6 +763,7 @@ export function Workspace({
     meetings: 'Meeting History',
     team: 'Team Directory',
     channels: 'Delivery Channels & Logs',
+    members: 'Members & Invites',
     settings: 'Account & Workspace Settings',
   };
 
@@ -819,6 +860,24 @@ export function Workspace({
                 </span>
                 <span className="font-mono text-xs tabular-nums opacity-75">
                   {deliveryLogs.length}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setActiveTab('members')}
+                className={`flex items-center justify-between gap-2.5 px-3 py-2 text-xs font-medium rounded-lg transition-colors whitespace-nowrap shrink-0 ${
+                  activeTab === 'members'
+                    ? 'bg-[#1D4ED8]/10 text-[#1D4ED8]'
+                    : 'text-neutral-600 hover:bg-neutral-100 hover:text-neutral-900'
+                }`}
+              >
+                <span className="flex items-center gap-2.5">
+                  <UserPlus className="w-4 h-4 shrink-0" />
+                  <span>Members</span>
+                </span>
+                <span className="font-mono text-xs tabular-nums opacity-75">
+                  {members.length}
                 </span>
               </button>
 
@@ -1979,7 +2038,269 @@ export function Workspace({
                         ))}
                       </tbody>
                     </table>
+                   </div>
+                 )}
+               </section>
+             </div>
+           ) : activeTab === 'members' ? (
+            /* Members & Invites */
+            <div className="space-y-6">
+              <section className="bg-white border border-neutral-200 rounded-xl p-6 space-y-4">
+                <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-3">
+                  <div>
+                    <h2 className="font-display text-base font-bold text-neutral-900">
+                      Workspace Members
+                    </h2>
+                    <p className="text-xs text-neutral-500 mt-0.5">
+                      Everyone who can read and edit{' '}
+                      <span className="font-semibold">
+                        {activeWorkspace?.name ?? 'this workspace'}
+                      </span>
+                      .
+                    </p>
                   </div>
+                  {canManageWorkspace && (
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        setInviteBusy(true);
+                        setInviteError('');
+                        try {
+                          const r = await fetch(
+                            wsUrl(`/api/workspaces/${activeWorkspaceId}/invites`),
+                            {
+                              method: 'POST',
+                              headers: authHeaders,
+                              body: JSON.stringify({ role: inviteRoleChoice }),
+                            }
+                          );
+                          const data = (await r.json()) as {
+                            invite?: { token: string };
+                            error?: string;
+                          };
+                          if (!r.ok || !data.invite) {
+                            setInviteError(data.error || 'Could not create invite.');
+                            return;
+                          }
+                          const url = `${window.location.origin}/invite/${data.invite.token}`;
+                          setInviteUrl(url);
+                          void navigator.clipboard?.writeText(url).catch(() => undefined);
+                          setCopiedInvite(true);
+                          setTimeout(() => setCopiedInvite(false), 2000);
+                        } catch {
+                          setInviteError('Network error while creating invite.');
+                        } finally {
+                          setInviteBusy(false);
+                        }
+                      }}
+                      disabled={inviteBusy}
+                      className="px-3.5 py-2 text-xs font-semibold text-white bg-[#1D4ED8] hover:bg-[#1E40AF] disabled:opacity-60 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap"
+                    >
+                      <UserPlus className="w-3.5 h-3.5" />
+                      {inviteBusy ? 'Generating...' : 'Invite Member'}
+                    </button>
+                  )}
+                </div>
+
+                {canManageWorkspace && (
+                  <div className="flex items-center gap-2 text-xs text-neutral-600">
+                    <label htmlFor="invite-role" className="font-medium">
+                      New member role:
+                    </label>
+                    <select
+                      id="invite-role"
+                      value={inviteRoleChoice}
+                      onChange={(e) => setInviteRoleChoice(e.target.value as 'admin' | 'member')}
+                      className="px-2 py-1 text-xs bg-white border border-neutral-300 rounded-md focus:outline-none focus:border-[#1D4ED8]"
+                    >
+                      <option value="member">Member</option>
+                      <option value="admin">Admin</option>
+                    </select>
+                    <span className="text-neutral-400">
+                      · 7-day expiry · single-use
+                    </span>
+                  </div>
+                )}
+
+                {inviteError && (
+                  <p className="text-xs text-red-700 bg-red-50 border border-red-200 rounded-lg px-3 py-2">
+                    {inviteError}
+                  </p>
+                )}
+
+                {inviteUrl && (
+                  <div className="flex items-center gap-2 px-3 py-2 bg-neutral-50 border border-neutral-200 rounded-lg">
+                    <code className="flex-1 text-xs font-mono text-neutral-700 truncate">
+                      {inviteUrl}
+                    </code>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void navigator.clipboard?.writeText(inviteUrl).catch(() => undefined);
+                        setCopiedInvite(true);
+                        setTimeout(() => setCopiedInvite(false), 2000);
+                      }}
+                      className="px-2 py-1 text-xs font-medium text-neutral-700 bg-white border border-neutral-300 rounded-md hover:bg-neutral-100 whitespace-nowrap inline-flex items-center gap-1"
+                    >
+                      {copiedInvite ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                      {copiedInvite ? 'Copied' : 'Copy'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setInviteUrl('');
+                        setCopiedInvite(false);
+                      }}
+                      className="text-xs text-neutral-500 hover:text-neutral-900"
+                    >
+                      Dismiss
+                    </button>
+                  </div>
+                )}
+
+                <div className="border-t border-neutral-200 -mx-6 mt-4 overflow-x-auto">
+                  <table className="w-full text-left border-collapse">
+                    <thead>
+                      <tr className="border-b border-neutral-200 bg-neutral-50 text-xs font-medium text-neutral-500">
+                        <th className="py-2.5 px-6">Name</th>
+                        <th className="py-2.5 px-4">Email</th>
+                        <th className="py-2.5 px-4">Role</th>
+                        <th className="py-2.5 px-4">Joined</th>
+                        <th className="py-2.5 px-4 text-right">Actions</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-neutral-200 text-xs">
+                      {members.map((m) => {
+                        const isSelf = m.userId === user.id;
+                        const memberCanChange =
+                          isOwner && !(m.role === 'owner' && m.userId !== user.id);
+                        const memberCanRemove =
+                          isOwner || (role === 'admin' && m.role === 'member');
+                        return (
+                          <tr key={m.userId} className="hover:bg-neutral-50/70">
+                            <td className="py-3 px-6 font-semibold text-neutral-900 whitespace-nowrap">
+                              {m.name}
+                              {isSelf && (
+                                <span className="ml-2 px-1.5 py-0.5 text-[10px] font-medium uppercase rounded bg-[#1D4ED8]/10 text-[#1D4ED8]">
+                                  you
+                                </span>
+                              )}
+                            </td>
+                            <td className="py-3 px-4 font-mono text-neutral-600">{m.email}</td>
+                            <td className="py-3 px-4">
+                              {memberCanChange ? (
+                                <select
+                                  value={m.role}
+                                  disabled={memberBusyUserId === m.userId}
+                                  onChange={async (e) => {
+                                    const newRole = e.target.value as WorkspaceRole;
+                                    if (newRole === m.role) return;
+                                    setMemberBusyUserId(m.userId);
+                                    setMemberActionError('');
+                                    try {
+                                      const r = await fetch(
+                                        wsUrl(
+                                          `/api/workspaces/${activeWorkspaceId}/members/${m.userId}`
+                                        ),
+                                        {
+                                          method: 'PATCH',
+                                          headers: authHeaders,
+                                          body: JSON.stringify({ role: newRole }),
+                                        }
+                                      );
+                                      const data = (await r.json()) as { error?: string };
+                                      if (!r.ok) {
+                                        setMemberActionError(
+                                          data.error || 'Could not change role.'
+                                        );
+                                        return;
+                                      }
+                                      setMembers((prev) =>
+                                        prev.map((x) =>
+                                          x.userId === m.userId ? { ...x, role: newRole } : x
+                                        )
+                                      );
+                                    } catch {
+                                      setMemberActionError('Network error while changing role.');
+                                    } finally {
+                                      setMemberBusyUserId(null);
+                                    }
+                                  }}
+                                  className="px-2 py-1 text-xs font-medium uppercase bg-white border border-neutral-300 rounded-md focus:outline-none focus:border-[#1D4ED8] disabled:opacity-60"
+                                >
+                                  <option value="member">Member</option>
+                                  <option value="admin">Admin</option>
+                                  <option value="owner">Owner</option>
+                                </select>
+                              ) : (
+                                <span className="px-1.5 py-0.5 text-[10px] font-medium uppercase rounded bg-neutral-100 text-neutral-700">
+                                  {m.role}
+                                </span>
+                              )}
+                            </td>
+                            <td className="py-3 px-4 font-mono text-neutral-500 whitespace-nowrap">
+                              {new Date(m.joinedAt).toLocaleDateString()}
+                            </td>
+                            <td className="py-3 px-4 text-right whitespace-nowrap">
+                              {memberCanRemove && !isSelf && (
+                                <button
+                                  type="button"
+                                  disabled={memberBusyUserId === m.userId}
+                                  onClick={async () => {
+                                    if (
+                                      !window.confirm(
+                                        `Remove ${m.name} from this workspace?`
+                                      )
+                                    ) {
+                                      return;
+                                    }
+                                    setMemberBusyUserId(m.userId);
+                                    setMemberActionError('');
+                                    try {
+                                      const r = await fetch(
+                                        wsUrl(
+                                          `/api/workspaces/${activeWorkspaceId}/members/${m.userId}`
+                                        ),
+                                        {
+                                          method: 'DELETE',
+                                          headers: authHeaders,
+                                        }
+                                      );
+                                      const data = (await r.json()) as { error?: string };
+                                      if (!r.ok) {
+                                        setMemberActionError(
+                                          data.error || 'Could not remove member.'
+                                        );
+                                        return;
+                                      }
+                                      setMembers((prev) =>
+                                        prev.filter((x) => x.userId !== m.userId)
+                                      );
+                                    } catch {
+                                      setMemberActionError(
+                                        'Network error while removing member.'
+                                      );
+                                    } finally {
+                                      setMemberBusyUserId(null);
+                                    }
+                                  }}
+                                  className="text-xs font-medium text-neutral-500 hover:text-red-600 disabled:opacity-60"
+                                >
+                                  Remove
+                                </button>
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+
+                {memberActionError && (
+                  <p className="text-xs text-red-700 bg-red-50 border border-red-200 rounded-lg px-3 py-2">
+                    {memberActionError}
+                  </p>
                 )}
               </section>
             </div>

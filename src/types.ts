@@ -20,6 +20,23 @@ export interface WorkspaceMembership {
   joinedAt: string;
 }
 
+export interface WorkspaceMember {
+  userId: string;
+  name: string;
+  email: string;
+  role: WorkspaceRole;
+  joinedAt: string;
+}
+
+export interface InvitePreview {
+  token: string;
+  workspaceName: string;
+  invitedRole: WorkspaceRole;
+  inviterName: string;
+  expiresAt: string;
+  status: 'active' | 'expired' | 'consumed';
+}
+
 export interface Attendee {
   id: string;
   userId: string;

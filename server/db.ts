@@ -125,6 +125,26 @@ const MIGRATIONS: string[] = [
   CREATE INDEX IF NOT EXISTS idx_audit_log_workspace_created
     ON audit_log(workspace_id, created_at);
   `,
+  // v3 — workspace invites (Phase C). One row per invite token; consumed
+  // tokens stay in place for audit/history but their `consumed_at` is set.
+  `
+  CREATE TABLE IF NOT EXISTS invites (
+    token          TEXT PRIMARY KEY,
+    workspace_id   TEXT NOT NULL,
+    invited_role   TEXT NOT NULL DEFAULT 'member'
+                     CHECK (invited_role IN ('admin','member')),
+    created_by     TEXT NOT NULL,
+    created_at     TEXT NOT NULL,
+    expires_at     TEXT NOT NULL,
+    consumed_at    TEXT,
+    consumed_by    TEXT,
+    FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE,
+    FOREIGN KEY (created_by)   REFERENCES users(id)      ON DELETE CASCADE,
+    FOREIGN KEY (consumed_by)  REFERENCES users(id)      ON DELETE SET NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_invites_workspace_created
+    ON invites(workspace_id, created_at);
+  `,
 ];
 
 let _db: Database.Database | null = null;

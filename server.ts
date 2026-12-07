@@ -8,7 +8,9 @@ import {
   addAttendee,
   addDeliveryLog,
   addSlackChannel,
+  changeMemberRole,
   changeOwnPassword,
+  createInvite,
   createSessionToken,
   createUser,
   createWorkspace,
@@ -17,15 +19,19 @@ import {
   deleteWorkspace,
   findUserByEmail,
   findUserById,
+  getInvitePreview,
   getMeeting,
   getUserDefaultWorkspaceId,
   getWorkspaceMembership,
   listAttendees,
   listDeliveryLogs,
   listMeetings,
+  listMembers,
   listSlackChannels,
   listWorkspacesForUser,
+  redeemInvite,
   removeAttendee,
+  removeMember,
   removeSlackChannel,
   renameWorkspace,
   saveMeeting,
@@ -34,6 +40,7 @@ import {
   verifyPassword,
   verifySessionToken,
   type ActionItem,
+  type Role,
   type StoredUser,
 } from './server/store.ts';
 import { parseNotesRuleBased, parseNotesWithGemini } from './server/parser.ts';
@@ -302,6 +309,92 @@ async function startServer(): Promise<Express> {
       return;
     }
     res.json({ ok: true });
+  });
+
+  // C.1 — list members of a workspace (any active member can read).
+  app.get('/api/workspaces/:id/members', requireAuth, (req: AuthedRequest, res) => {
+    const result = listMembers(req.params.id, req.authUser!.id);
+    if ('error' in result) {
+      res.status(404).json({ error: result.error });
+      return;
+    }
+    res.json({ members: result });
+  });
+
+  // C.2 — generate an invite token (Owner/Admin only).
+  app.post('/api/workspaces/:id/invites', requireAuth, (req: AuthedRequest, res) => {
+    const body = req.body || {};
+    const requestedRole =
+      body.role === 'admin' || body.role === 'member' ? body.role : 'member';
+    const result = createInvite(req.params.id, req.authUser!.id, requestedRole);
+    if (!result.ok) {
+      const status = result.error === 'Workspace not found.' ? 404 : 400;
+      res.status(status).json({ error: result.error });
+      return;
+    }
+    res.status(201).json({ invite: result.invite });
+  });
+
+  // C.5 — change a member's role (Owner only).
+  app.patch(
+    '/api/workspaces/:id/members/:userId',
+    requireAuth,
+    (req: AuthedRequest, res) => {
+      const newRole = req.body?.role as Role | undefined;
+      if (!newRole || (newRole !== 'owner' && newRole !== 'admin' && newRole !== 'member')) {
+        res.status(400).json({ error: 'role must be owner, admin, or member.' });
+        return;
+      }
+      const result = changeMemberRole(
+        req.params.id,
+        req.params.userId,
+        newRole,
+        req.authUser!.id
+      );
+      if (!result.ok) {
+        res.status(result.status).json({ error: result.error });
+        return;
+      }
+      res.json({ ok: true });
+    }
+  );
+
+  // C.6 — remove a member (Owner/Admin, last-Owner guarded).
+  app.delete(
+    '/api/workspaces/:id/members/:userId',
+    requireAuth,
+    (req: AuthedRequest, res) => {
+      const result = removeMember(
+        req.params.id,
+        req.params.userId,
+        req.authUser!.id
+      );
+      if (!result.ok) {
+        res.status(result.status).json({ error: result.error });
+        return;
+      }
+      res.json({ ok: true });
+    }
+  );
+
+  // C.3 — public invite preview. Does NOT require auth.
+  app.get('/api/invites/:token', (req, res) => {
+    const result = getInvitePreview(req.params.token);
+    if ('error' in result) {
+      res.status(404).json({ error: result.error });
+      return;
+    }
+    res.json({ invite: result });
+  });
+
+  // C.4 — redeem an invite (authed).
+  app.post('/api/invites/:token/redeem', requireAuth, (req: AuthedRequest, res) => {
+    const result = redeemInvite(req.params.token, req.authUser!.id);
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    res.json({ workspaceId: result.workspaceId, role: result.role });
   });
 
   // Authenticated parsing route (supports 'ai' via Gemini or 'rules' deterministic parser)

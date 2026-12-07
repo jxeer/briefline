@@ -877,3 +877,302 @@ export function deleteWorkspace(
   getDb().prepare('DELETE FROM workspaces WHERE id = ?').run(workspaceId);
   return { ok: true };
 }
+
+// ---------------------------------------------------------------------------
+// Members + invites (Phase C).
+// ---------------------------------------------------------------------------
+
+export interface WorkspaceMember {
+  userId: string;
+  name: string;
+  email: string;
+  role: Role;
+  joinedAt: string;
+}
+
+/** Members of a workspace. The caller must already be a member to view. */
+export function listMembers(
+  workspaceId: string,
+  actorUserId: string
+): WorkspaceMember[] | { error: string } {
+  if (!getWorkspaceMembership(actorUserId, workspaceId)) {
+    return { error: 'Workspace not found.' };
+  }
+  const rows = getDb()
+    .prepare(
+      `SELECT m.user_id, m.role, m.joined_at, u.name, u.email
+         FROM workspace_members m
+         JOIN users u ON u.id = m.user_id
+        WHERE m.workspace_id = ?
+        ORDER BY m.joined_at ASC`
+    )
+    .all(workspaceId) as Array<{
+      user_id: string;
+      name: string;
+      email: string;
+      role: Role;
+      joined_at: string;
+    }>;
+  return rows.map((row) => ({
+    userId: row.user_id,
+    name: row.name,
+    email: row.email,
+    role: row.role,
+    joinedAt: row.joined_at,
+  }));
+}
+
+export interface InviteRecord {
+  token: string;
+  workspaceId: string;
+  workspaceName: string;
+  invitedRole: Role;
+  createdBy: string;
+  inviterName: string;
+  createdAt: string;
+  expiresAt: string;
+  consumedAt: string | null;
+  consumedBy: string | null;
+}
+
+const INVITE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+
+/**
+ * Generate a single-use invite token. Owner/Admin only. The new member will
+ * join with the given role (default 'member'). 'owner' cannot be invited —
+ * new Owners must be promoted from admin/member via PATCH /members/:id.
+ */
+export function createInvite(
+  workspaceId: string,
+  actorUserId: string,
+  invitedRole: Role = 'member'
+): { ok: true; invite: InviteRecord } | { ok: false; error: string } {
+  if (invitedRole !== 'admin' && invitedRole !== 'member') {
+    return { ok: false, error: 'Invited role must be admin or member.' };
+  }
+  const actorRole = getWorkspaceMembership(actorUserId, workspaceId)?.role;
+  if (!actorRole) return { ok: false, error: 'Workspace not found.' };
+  if (actorRole !== 'owner' && actorRole !== 'admin') {
+    return { ok: false, error: 'Only Owners or Admins can invite members.' };
+  }
+  const db = getDb();
+  const workspace = db
+    .prepare('SELECT name FROM workspaces WHERE id = ?')
+    .get(workspaceId) as { name: string } | undefined;
+  if (!workspace) return { ok: false, error: 'Workspace not found.' };
+
+  const token = crypto.randomBytes(32).toString('base64url');
+  const now = new Date();
+  const expiresAt = new Date(now.getTime() + INVITE_TTL_MS);
+  db.prepare(
+    `INSERT INTO invites
+      (token, workspace_id, invited_role, created_by, created_at, expires_at)
+     VALUES (?, ?, ?, ?, ?, ?)`
+  ).run(
+    token,
+    workspaceId,
+    invitedRole,
+    actorUserId,
+    now.toISOString(),
+    expiresAt.toISOString()
+  );
+  const inviter = findUserById(actorUserId);
+  return {
+    ok: true,
+    invite: {
+      token,
+      workspaceId,
+      workspaceName: workspace.name,
+      invitedRole,
+      createdBy: actorUserId,
+      inviterName: inviter?.name ?? '',
+      createdAt: now.toISOString(),
+      expiresAt: expiresAt.toISOString(),
+      consumedAt: null,
+      consumedBy: null,
+    },
+  };
+}
+
+/** Public preview of an invite (no caller identity required). */
+export interface InvitePreview {
+  token: string;
+  workspaceName: string;
+  invitedRole: Role;
+  inviterName: string;
+  expiresAt: string;
+  status: 'active' | 'expired' | 'consumed';
+}
+
+export function getInvitePreview(token: string): InvitePreview | { error: string } {
+  const row = getDb()
+    .prepare(
+      `SELECT i.token, i.workspace_id, i.invited_role, i.created_by, i.expires_at,
+              i.consumed_at, w.name AS workspace_name, u.name AS inviter_name
+         FROM invites i
+         JOIN workspaces w ON w.id = i.workspace_id
+         JOIN users u ON u.id = i.created_by
+        WHERE i.token = ?`
+    )
+    .get(token) as
+    | {
+        token: string;
+        workspace_id: string;
+        invited_role: Role;
+        created_by: string;
+        expires_at: string;
+        consumed_at: string | null;
+        workspace_name: string;
+        inviter_name: string;
+      }
+    | undefined;
+  if (!row) return { error: 'Invite not found.' };
+  const status: InvitePreview['status'] = row.consumed_at
+    ? 'consumed'
+    : new Date(row.expires_at).getTime() <= Date.now()
+    ? 'expired'
+    : 'active';
+  return {
+    token: row.token,
+    workspaceName: row.workspace_name,
+    invitedRole: row.invited_role,
+    inviterName: row.inviter_name,
+    expiresAt: row.expires_at,
+    status,
+  };
+}
+
+/**
+ * Redeem an invite token. Authed users only — the redeemer becomes a
+ * member of the workspace with the invited role. Errors:
+ *   - 404: token doesn't exist (or workspace was deleted -> FK cascade)
+ *   - 410: token expired or already consumed
+ *   - 409: redeemer is already a member of the workspace
+ */
+export function redeemInvite(
+  token: string,
+  redeemerUserId: string
+):
+  | { ok: true; workspaceId: string; role: Role }
+  | { ok: false; status: number; error: string } {
+  const db = getDb();
+  const row = db
+    .prepare(
+      'SELECT workspace_id, invited_role, expires_at, consumed_at FROM invites WHERE token = ?'
+    )
+    .get(token) as
+    | {
+        workspace_id: string;
+        invited_role: Role;
+        expires_at: string;
+        consumed_at: string | null;
+      }
+    | undefined;
+  if (!row) return { ok: false, status: 404, error: 'Invite not found.' };
+  if (row.consumed_at) {
+    return { ok: false, status: 410, error: 'Invite already used.' };
+  }
+  if (new Date(row.expires_at).getTime() <= Date.now()) {
+    return { ok: false, status: 410, error: 'Invite has expired.' };
+  }
+  const existing = getWorkspaceMembership(redeemerUserId, row.workspace_id);
+  if (existing) {
+    return { ok: false, status: 409, error: 'You are already a member of that workspace.' };
+  }
+  const now = new Date().toISOString();
+  const tx = db.transaction(() => {
+    db.prepare(
+      `INSERT INTO workspace_members (workspace_id, user_id, role, joined_at)
+       VALUES (?, ?, ?, ?)`
+    ).run(row.workspace_id, redeemerUserId, row.invited_role, now);
+    db.prepare(
+      `UPDATE invites SET consumed_at = ?, consumed_by = ? WHERE token = ?`
+    ).run(now, redeemerUserId, token);
+  });
+  tx();
+  return { ok: true, workspaceId: row.workspace_id, role: row.invited_role };
+}
+
+/** Change a member's role. Owner only. Last Owner cannot be demoted. */
+export function changeMemberRole(
+  workspaceId: string,
+  targetUserId: string,
+  newRole: Role,
+  actorUserId: string
+): { ok: true } | { ok: false; status: number; error: string } {
+  if (newRole !== 'owner' && newRole !== 'admin' && newRole !== 'member') {
+    return { ok: false, status: 400, error: 'Invalid role.' };
+  }
+  const actorRole = getWorkspaceMembership(actorUserId, workspaceId)?.role;
+  if (actorRole !== 'owner') {
+    return { ok: false, status: 403, error: 'Only Owners can change member roles.' };
+  }
+  const target = getWorkspaceMembership(targetUserId, workspaceId);
+  if (!target) return { ok: false, status: 404, error: 'Member not found.' };
+
+  if (target.role === 'owner' && newRole !== 'owner') {
+    const otherOwners = getDb()
+      .prepare(
+        `SELECT COUNT(*) AS n FROM workspace_members
+          WHERE workspace_id = ? AND role = 'owner' AND user_id != ?`
+      )
+      .get(workspaceId, targetUserId) as { n: number };
+    if (otherOwners.n === 0) {
+      return {
+        ok: false,
+        status: 400,
+        error: 'Cannot demote the last Owner. Promote someone else first.',
+      };
+    }
+  }
+  getDb()
+    .prepare(
+      'UPDATE workspace_members SET role = ? WHERE workspace_id = ? AND user_id = ?'
+    )
+    .run(newRole, workspaceId, targetUserId);
+  return { ok: true };
+}
+
+/** Remove a member. Owner/Admin. Last Owner cannot be removed. */
+export function removeMember(
+  workspaceId: string,
+  targetUserId: string,
+  actorUserId: string
+): { ok: true } | { ok: false; status: number; error: string } {
+  const actorRole = getWorkspaceMembership(actorUserId, workspaceId)?.role;
+  if (!actorRole) return { ok: false, status: 404, error: 'Workspace not found.' };
+  if (actorRole !== 'owner' && actorRole !== 'admin') {
+    return { ok: false, status: 403, error: 'Only Owners or Admins can remove members.' };
+  }
+  const target = getWorkspaceMembership(targetUserId, workspaceId);
+  if (!target) return { ok: false, status: 404, error: 'Member not found.' };
+
+  if (target.role === 'owner') {
+    const otherOwners = getDb()
+      .prepare(
+        `SELECT COUNT(*) AS n FROM workspace_members
+          WHERE workspace_id = ? AND role = 'owner' AND user_id != ?`
+      )
+      .get(workspaceId, targetUserId) as { n: number };
+    if (otherOwners.n === 0) {
+      return {
+        ok: false,
+        status: 400,
+        error: 'Cannot remove the last Owner. Transfer ownership first.',
+      };
+    }
+    if (actorRole !== 'owner' && target.role === 'owner') {
+      // Admin should never hit this branch because the guard above requires
+      // owner to remove an owner — but keep the explicit check for clarity.
+      return {
+        ok: false,
+        status: 403,
+        error: 'Only Owners can remove another Owner.',
+      };
+    }
+  }
+  getDb()
+    .prepare('DELETE FROM workspace_members WHERE workspace_id = ? AND user_id = ?')
+    .run(workspaceId, targetUserId);
+  return { ok: true };
+}

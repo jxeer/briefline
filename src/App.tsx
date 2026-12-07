@@ -1,10 +1,19 @@
 import { useEffect, useState } from 'react';
 import { AuthModal } from './components/AuthModal';
+import { InviteRedeem } from './components/InviteRedeem';
 import { LandingWebsite } from './components/LandingWebsite';
 import { Workspace } from './components/Workspace';
-import type { User, WorkspaceMembership } from './types';
+import type { User, WorkspaceMembership, WorkspaceRole } from './types';
 
 const STORAGE_KEY = 'briefline.session.v1';
+
+// Pull an invite token out of the URL path. Used by the standalone
+// /invite/:token redemption page so users landing from an email/link can
+// accept without first clicking through the marketing site.
+function readInviteTokenFromUrl(): string | null {
+  const match = window.location.pathname.match(/^\/invite\/([A-Za-z0-9_-]+)\/?$/);
+  return match ? match[1] : null;
+}
 
 // Persisted session shape: { user, token, activeWorkspaceId }. We keep all
 // three so the workspace can rehydrate immediately on mount while
@@ -46,6 +55,7 @@ function writePersistedSession(session: PersistedSession | null): void {
 
 export default function App() {
   const initial = readPersistedSession();
+  const initialInviteToken = readInviteTokenFromUrl();
   const [user, setUser] = useState<User | null>(initial?.user ?? null);
   const [token, setToken] = useState<string>(initial?.token ?? '');
   const [workspaces, setWorkspaces] = useState<WorkspaceMembership[]>([]);
@@ -56,7 +66,10 @@ export default function App() {
   // we use it to skip the landing page and jump straight to the workspace
   // while /api/auth/me confirms the token is still valid.
   const [rehydrating, setRehydrating] = useState<boolean>(Boolean(initial));
-  const [view, setView] = useState<'website' | 'workspace'>(initial ? 'workspace' : 'website');
+  const [view, setView] = useState<'website' | 'workspace' | 'invite'>(
+    initialInviteToken ? 'invite' : initial ? 'workspace' : 'website'
+  );
+  const [inviteToken, setInviteToken] = useState<string | null>(initialInviteToken);
   const [authModalMode, setAuthModalMode] = useState<'signup' | 'login' | null>(null);
   const [sandboxDraftNotes, setSandboxDraftNotes] = useState<string | undefined>(undefined);
 
@@ -177,8 +190,41 @@ export default function App() {
     setActiveWorkspaceId(nextId);
   }
 
+  // Same as handleAuthSuccess, but stays on the invite page so the user
+  // can actually click Accept after signing up / signing in.
+  function handleAuthSuccessOnInvitePage(user: User, sessionToken: string): void {
+    setUser(user);
+    setToken(sessionToken);
+    writePersistedSession({ user, token: sessionToken });
+    setAuthModalMode(null);
+    // Note: deliberately does NOT change `view`. InviteRedeem re-renders
+    // with the new sessionToken and offers the Accept button.
+  }
+
   function handleUserUpdated(nextUser: User): void {
     setUser(nextUser);
+  }
+
+  function handleInviteRedeemed(workspaceId: string, _role: WorkspaceRole): void {
+    // Add the new workspace to the list and activate it. Wipe the URL so
+    // a refresh doesn't bounce the user back to the redemption page.
+    setWorkspaces((prev) => {
+      if (prev.some((w) => w.id === workspaceId)) return prev;
+      // We don't know the joinedAt from the redeem response; refetch the
+      // list so the new membership shows up with proper metadata.
+      void fetch('/api/workspaces', { headers: { Authorization: `Bearer ${token}` } })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((data: { workspaces?: WorkspaceMembership[] } | null) => {
+          if (data?.workspaces) setWorkspaces(data.workspaces);
+        });
+      return prev;
+    });
+    setActiveWorkspaceId(workspaceId);
+    setInviteToken(null);
+    setView('workspace');
+    if (window.location.pathname.startsWith('/invite/')) {
+      window.history.replaceState(null, '', '/');
+    }
   }
 
   return (
@@ -196,6 +242,21 @@ export default function App() {
           onActiveWorkspaceChanged={handleActiveWorkspaceChanged}
           onUserUpdated={handleUserUpdated}
         />
+      ) : view === 'invite' && inviteToken ? (
+        <InviteRedeem
+          token={inviteToken}
+          currentUser={user}
+          sessionToken={token}
+          onAuthSuccess={handleAuthSuccessOnInvitePage}
+          onRedeemed={handleInviteRedeemed}
+          onBackToWebsite={() => {
+            setInviteToken(null);
+            if (window.location.pathname.startsWith('/invite/')) {
+              window.history.replaceState(null, '', '/');
+            }
+            setView(user && token ? 'workspace' : 'website');
+          }}
+        />
       ) : (
         <LandingWebsite
           currentUser={user}
@@ -204,7 +265,7 @@ export default function App() {
         />
       )}
 
-      {authModalMode && (
+      {authModalMode && view !== 'invite' && (
         <AuthModal
           initialMode={authModalMode}
           onClose={() => setAuthModalMode(null)}
