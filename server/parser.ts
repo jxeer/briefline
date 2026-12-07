@@ -199,6 +199,28 @@ export function parseNotesRuleBased(
   };
 }
 
+/**
+ * The Gemini model used for AI parsing.
+ *
+ * Google retires models on a schedule, and a retired model answers with a
+ * 404 that names its replacement rather than a clear deprecation notice.
+ * `gemini-2.0-flash` was retired in December 2026 — it had been hardcoded
+ * here since the original AI Studio scaffold — so the default is overridable
+ * with GEMINI_MODEL: a retirement can then be handled with an env var and a
+ * redeploy instead of a code change.
+ *
+ * The default was picked by probing the live API with a real key:
+ *   - `gemini-3.5-flash`, `gemini-3.6-flash`, `gemini-3.5-flash-lite` and
+ *     `gemini-4-hydrogen` all respond normally.
+ *   - `gemini-2.5-flash` and `gemini-4-argon` answer 404 ("no longer
+ *     available to new users").
+ *   - `gemini-4-carbon` answers 429 ("you exceeded your current quota"),
+ *     which on the free tier affects the newest models.
+ *   - `gemini-3.7-flash`, `gemini-3.8-flash` and `gemini-flash-latest`
+ *     did not respond within 15s and were unusable in practice.
+ */
+export const GEMINI_MODEL = process.env.GEMINI_MODEL?.trim() || 'gemini-3.5-flash';
+
 export async function parseNotesWithGemini(
   notes: string,
   meetingTitle: string,
@@ -216,6 +238,19 @@ export async function parseNotesWithGemini(
     httpOptions: {
       headers: {
         'User-Agent': 'aistudio-build',
+      },
+      // The SDK defaults to 5 attempts with exponential backoff starting at
+      // 1s and capped at 60s. On a serverless runtime that backoff can
+      // outlive the function's own time limit, so a failing call surfaces
+      // as an opaque 504 instead of the real API error. Bound it: two
+      // attempts, and a per-request timeout that leaves room for the
+      // response to be turned into a useful error message. The worst case
+      // is 2 x 12s, which still fits inside Vercel's 30s function limit.
+      timeout: 12_000,
+      retryOptions: {
+        attempts: 2,
+        initialDelay: 0.5,
+        maxDelay: 2,
       },
     },
   });
@@ -238,50 +273,67 @@ export async function parseNotesWithGemini(
     .filter(Boolean)
     .join('\n\n');
 
-  const response = await ai.models.generateContent({
-    model: 'gemini-2.0-flash',
-    contents: prompt,
-    config: {
-      systemInstruction:
-        'You are an executive meeting follow-up extractor. Return concise, concrete action items grounded strictly in the provided notes.',
-      responseMimeType: 'application/json',
-      responseSchema: {
-        type: Type.OBJECT,
-        properties: {
-          summary: {
-            type: Type.STRING,
-            description: 'A 1-2 sentence summary of key decisions and next steps.',
-          },
-          detectedAttendees: {
-            type: Type.ARRAY,
-            items: { type: Type.STRING },
-            description: 'Names of attendees or owners mentioned in the notes.',
-          },
-          actionItems: {
-            type: Type.ARRAY,
-            items: {
-              type: Type.OBJECT,
-              properties: {
-                task: { type: Type.STRING, description: 'Clear, actionable task description.' },
-                assigneeName: { type: Type.STRING, description: 'Owner name or "Unassigned".' },
-                dueDate: { type: Type.STRING, description: 'Due date or timeframe, or "TBD".' },
-                priority: {
-                  type: Type.STRING,
-                  description: 'One of: high, medium, low.',
+  let response;
+  try {
+    response = await ai.models.generateContent({
+      model: GEMINI_MODEL,
+      contents: prompt,
+      config: {
+        systemInstruction:
+          'You are an executive meeting follow-up extractor. Return concise, concrete action items grounded strictly in the provided notes.',
+        responseMimeType: 'application/json',
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            summary: {
+              type: Type.STRING,
+              description: 'A 1-2 sentence summary of key decisions and next steps.',
+            },
+            detectedAttendees: {
+              type: Type.ARRAY,
+              items: { type: Type.STRING },
+              description: 'Names of attendees or owners mentioned in the notes.',
+            },
+            actionItems: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  task: { type: Type.STRING, description: 'Clear, actionable task description.' },
+                  assigneeName: { type: Type.STRING, description: 'Owner name or "Unassigned".' },
+                  dueDate: { type: Type.STRING, description: 'Due date or timeframe, or "TBD".' },
+                  priority: {
+                    type: Type.STRING,
+                    description: 'One of: high, medium, low.',
+                  },
+                  context: {
+                    type: Type.STRING,
+                    description: 'Brief topic or decision context from the notes.',
+                  },
                 },
-                context: {
-                  type: Type.STRING,
-                  description: 'Brief topic or decision context from the notes.',
-                },
+                required: ['task', 'assigneeName', 'dueDate', 'priority'],
               },
-              required: ['task', 'assigneeName', 'dueDate', 'priority'],
             },
           },
+          required: ['summary', 'detectedAttendees', 'actionItems'],
         },
-        required: ['summary', 'detectedAttendees', 'actionItems'],
       },
-    },
-  });
+    });
+  } catch (err) {
+    // A retired model is the most likely failure here and its error message
+    // is buried in a nested JSON payload. Rewrite it so the operator knows
+    // exactly which env var to change.
+    const message = err instanceof Error ? err.message : String(err);
+    if (/NOT_FOUND|no longer available|not found/i.test(message)) {
+      throw new Error(
+        `The Gemini model "${GEMINI_MODEL}" is not available to this API key. ` +
+          `Set the GEMINI_MODEL environment variable to a model your key can call ` +
+          `(see https://aistudio.google.com/app/prompts) and redeploy. ` +
+          `Underlying error: ${message}`
+      );
+    }
+    throw err;
+  }
 
   const rawText = (response.text ?? '{}').trim();
   const parsed = JSON.parse(rawText) as {

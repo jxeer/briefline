@@ -317,4 +317,86 @@ Still open from the original P1 list, and from P2:
 - `package.json` is still named `react-example`.
 - Both `bun.lock` and `package-lock.json` are committed; CI uses npm.
 
+## Phase 8 — Production credentials + the Gemini model fix (2026-12-07)
+
+The user supplied the remaining production credentials. Setting them surfaced a
+latent bug that had been dormant since the original AI Studio scaffold.
+
+- [x] **8.1 `gemini-2.0-flash` was retired** — PLAN's Phase 1 entry "fixed" the
+      scaffold's invalid `gemini-4-hydrogen` by switching to `gemini-2.0-flash`.
+      That model has since been retired too, so AI mode 502'd in production:
+      `This model models/gemini-2.0-flash is no longer available ... use
+      models/gemini-3.8-flash`. The 404 arrived with Google's own suggestion
+      rather than a clear deprecation notice, so nothing in the codebase could
+      have flagged it earlier — the key had simply never been set in production.
+- [x] **8.2 The suggested replacement also did not work** — `gemini-3.8-flash`
+      exists in the model list but never responded; the request hung until
+      Vercel's 30-second function limit expired and the caller saw an opaque
+      `504 FUNCTION_INVOCATION_TIMEOUT` with no application error in the logs.
+      Two causes were stacked: the model did not answer within the time budget,
+      and the `@google/genai` SDK's default retry policy (5 attempts, 1s
+      initial delay, 60s max delay) meant a failing call could never surface
+      its real error before the runtime killed it.
+- [x] **8.3 Probe the live API instead of guessing** — a temporary diagnostic
+      route (removed again in the same change) listed the models the key can
+      call and issued a minimal `generateContent` request against each. Results:
+
+      | Model | Result |
+      |---|---|
+      | `gemini-3.5-flash` | 200 — works |
+      | `gemini-3.6-flash` | 200 — works |
+      | `gemini-3.5-flash-lite` | 200 — works |
+      | `gemini-4-hydrogen` | 200 — works (the original scaffold name was valid after all) |
+      | `gemini-3.7-flash` | no response within 15s |
+      | `gemini-3.8-flash` | no response within 15s |
+      | `gemini-flash-latest` | no response within 15s |
+      | `gemini-2.5-flash` | 404 "no longer available to new users" |
+      | `gemini-4-argon` | 404 "no longer available to new users" |
+      | `gemini-2.0-flash` | 404 "no longer available" |
+      | `gemini-4-carbon` | 429 "you exceeded your current quota" |
+
+- [x] **8.4 Make the model overridable** — `GEMINI_MODEL` now defaults to
+      `gemini-3.5-flash`. A retirement can then be handled with an env var and
+      a redeploy instead of a code change. The reasoning is recorded in a
+      comment above the constant in `server/parser.ts`.
+- [x] **8.5 Bound the SDK's retries and timeout** — `httpOptions.timeout` is
+      12s and `retryOptions.attempts` is 2 (from the SDK defaults of no timeout
+      and 5 attempts with a 60s max backoff). The worst case now fits inside
+      Vercel's 30s function limit, so a failing call returns a real error
+      instead of a `504`.
+- [x] **8.6 Actionable error for a retired model** — a `NOT_FOUND` from the
+      API is rewritten to name the env var to change, instead of surfacing a
+      nested JSON payload.
+- [x] **8.7 Verified in production** — `POST /api/parse-notes` with
+      `mode: "ai"` now returns **200 in ~5.5s** with a correct summary, three
+      detected attendees and three action items (assignees, due dates and
+      priorities), and directory matching resolving owners to their seeded
+      attendee records.
+- [x] **8.8 Resend needs no SMTP credentials** — `isServerEmailConfigured()`
+      returns `provider: 'resend'` as soon as `RESEND_API_KEY` is set; the SMTP
+      variables are only the alternative transport. `SMTP_FROM` *is* still
+      required, because it is the `From:` address for the Resend path too and
+      the fallback (the workspace owner's own address) is rejected by Resend.
+      It is now set to `Briefline <onboarding@resend.dev>`.
+- [x] **8.9 Verified in production** — `/api/health` reports
+      `{"configured":true,"provider":"resend"}`; a real delivery to
+      `julian.xeer@gmail.com` returned `status: "sent"` and appears in the
+      delivery log as `sent`.
+- [x] **8.10 Google OAuth verified in production** — `/api/auth/oauth/providers`
+      returns `{"google": true}`, and `/api/auth/oauth/google/start` redirects
+      to Google's consent screen with the right client id,
+      `redirect_uri=https://briefline-flame.vercel.app/api/auth/oauth/google/callback`
+      and `scope=openid email profile`.
+
+Two caveats worth remembering:
+
+- Resend's free tier only sends to the address on the Resend account unless a
+  sending domain is verified, and the seeded demo attendees use
+  `@example.com` addresses that Resend rejects outright. Replace them with
+  real addresses in the Team tab before testing delivery.
+- The Gemini free tier is quota-limited, and the newest models return
+  `429 "you exceeded your current quota"` for a free key. `gemini-3.5-flash`
+  is the safe default; if AI mode starts failing with a quota error, that is
+  the reason.
+
 

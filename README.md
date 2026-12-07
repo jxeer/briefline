@@ -73,11 +73,12 @@ All variables are optional unless noted. Briefline auto-detects what's configure
 | `BRIEFLINE_DB_URL` | Explicit database override. Takes precedence over `TURSO_DATABASE_URL`. Any libSQL-compatible URL, including `:memory:`. |
 | `SESSION_SECRET`   | HMAC secret for session tokens. **Set this in production** so sessions survive restarts and instance recycles. Otherwise a random per-process value is used and every user is logged out whenever the process restarts. |
 | `GEMINI_API_KEY`   | Required only for AI parser mode. Rules mode ignores it.             |
+| `GEMINI_MODEL`     | Which Gemini model the AI parser calls. Defaults to `gemini-3.5-flash`; override when Google retires the current one. |
 | `SMTP_HOST`        | SMTP server hostname for direct email dispatch.                      |
 | `SMTP_PORT`        | SMTP port (defaults to 587; uses implicit TLS if 465).               |
 | `SMTP_USER`        | SMTP username.                                                       |
 | `SMTP_PASS`        | SMTP password.                                                       |
-| `SMTP_FROM`        | Optional `From:` header override; defaults to `Name <account email>`. |
+| `SMTP_FROM`        | The `From:` address for outgoing email. Used for **both** the SMTP and the Resend path. On Resend's free tier this must be `onboarding@resend.dev` (which can only send to your own Resend account email) unless you have verified a sending domain. |
 | `RESEND_API_KEY`   | Resend API key (alternative to SMTP for direct email dispatch).      |
 | `PORT`             | HTTP port (defaults to 3000).                                        |
 | `APP_URL`          | Public URL where the app is hosted. Used for OAuth redirect URIs and self-referential links. |
@@ -91,6 +92,23 @@ All variables are optional unless noted. Briefline auto-detects what's configure
 | `DISABLE_HMR`      | Set to `true` to disable Vite HMR + file watching (useful in agentic edit loops). |
 
 When neither `SMTP_*` nor `RESEND_API_KEY` is set, `/api/deliver/email` still succeeds but returns `.eml` + `mailto:` payloads you can send from your mail client.
+
+### Email on Resend's free tier
+
+Resend's free tier can only send to the email address on your Resend account,
+unless you verify a sending domain. Two things follow:
+
+- **`SMTP_FROM` must be set.** It is the `From:` address for both the SMTP and
+  the Resend path. Without it the app falls back to the workspace owner's own
+  address, which Resend rejects. On the free tier use
+  `Briefline <onboarding@resend.dev>`; once you have verified a domain, use
+  anything on it.
+- **The demo attendees cannot receive mail.** A new workspace is seeded with
+  `maya.lin@example.com`, `david.park@example.com` and
+  `elena.rostova@example.com`. Resend rejects those addresses outright
+  (`422 Invalid 'to' field ... use our testing email address instead of
+  domains like 'example.com'`). Replace them with real addresses in the Team
+  tab before testing delivery.
 
 ## API surface
 
