@@ -476,4 +476,132 @@ Two caveats worth remembering:
   is the safe default; if AI mode starts failing with a quota error, that is
   the reason.
 
+## Phase 10 — Slack coverage, the smoke test, and housekeeping (2026-12-07)
+
+The last of the engineering items from the original P2 list.
+
+- [x] **10.1 Slack delivery tests (16 cases)** — `tests/slack-delivery.test.ts`.
+      Slack is a headline feature and had **zero** automated coverage. The
+      suite covers the webhook URL allowlist (HTTPS only, `hooks.slack.com`
+      and `hooks.slack-gov.com` only, `/services/` path only, and — the
+      important one — that `hooks.slack.com.evil.com` is rejected, so the app
+      cannot be used as an open request relay); the Block Kit builder
+      (grouping items by assignee rather than by item, the summary block,
+      high-priority markers, unassigned items); the channel CRUD; the
+      preview route proving it does not post to Slack; the dispatch route
+      asserting the exact outbound request (URL, method and Block Kit body);
+      and the failure path, where a 404 from Slack is reported and recorded
+      in the delivery log as `failed`.
+
+      The allowlist deliberately forbids pointing the webhook at a local
+      test server, so the dispatch stubs `globalThis.fetch` and asserts on
+      the request that *would* have gone out — which is the part that
+      actually matters.
+- [x] **10.2 The serverless smoke test is real now (4 cases)** —
+      `tests/smoke.test.ts`. The harness at `tests/_smoke/server.mjs` had
+      existed since Phase 5 but nothing referenced it, so it never ran. It
+      is replaced by a test that boots `api/index.ts` — the actual Vercel
+      entry point — on a Node HTTP server, which is structurally what Vercel
+      does internally. It covers the deployment path the rest of the suite
+      never touches: the `await ready()` cold-start barrier, the serverless
+      handler's own error handling, and a full sign-up -> session ->
+      workspace -> attendees round trip. The database is a throwaway SQLite
+      file in the OS temp directory, so it never touches a developer's
+      `data/briefline.sqlite`.
+- [x] **10.3 Housekeeping** — `package.json` is named `briefline` at version
+      `0.1.0` (it was still called `react-example` from the original AI
+      Studio scaffold) with a description. `bun.lock` is deleted: nothing in
+      the repo used Bun — CI, the Dockerfile and the Vercel build all use
+      npm — and two lockfiles meant two possible dependency trees.
+- [x] **10.4 Secrets hygiene on the Vercel project** — `TURSO_AUTH_TOKEN`,
+      `TURSO_DATABASE_URL` and `SESSION_SECRET` had been added as
+      `encrypted`, which leaves them readable in the dashboard. All three
+      are now `sensitive` (write-only), the Turso token was rotated, and the
+      old signing keys were invalidated so the previously-readable token
+      answers 401. Redeployed and re-verified end to end. See P9 below.
+
+Total: **147/147 pass** (102 backend + 25 front-end + 16 Slack + 4 smoke),
+`npm run lint` clean.
+
+## Roadmap to project completion
+
+What "complete" means for Briefline, in priority order. Items 1–3 are the
+last engineering work; everything after that is production hardening and
+product scope.
+
+### Engineering (do these next)
+
+- [ ] **E1. End-to-end browser test** — the smoke test covers the serverless
+      entry point over HTTP, but nothing drives the real UI in a browser
+      (Playwright). The front-end suite renders components in isolation;
+      it never clicks through the app the way a user does.
+- [ ] **E2. Coverage for the email delivery path** — `tests/slack-delivery.test.ts`
+      covers Slack; the Resend/SMTP path, the `.eml` generation and the
+      `mailto:` fallback have no equivalent unit coverage.
+- [ ] **E3. Rate-limit coverage against the real database limiter** — the
+      limiter is exercised in `tests/persistence.test.ts`, but not through
+      the HTTP middleware with a real client IP.
+
+### Production hardening
+
+- [ ] **P1. Unblock GitHub Actions.** Every run has failed with "The job was
+      not started because your account is locked due to a billing issue",
+      and the billing page shows nothing owed. The lock is account-level and
+      sits outside the repository. Check, in order:
+      <https://github.com/settings/billing> for a failed or expired payment
+      method on *any* GitHub product; the **Budgets and alerts** page for a
+      $0 Actions spending limit that has been reached; and
+      <https://github.com/settings/installations> for a marketplace
+      subscription (the Vercel GitHub App is one) with a lapsed payment
+      method. A failed marketplace payment is the most likely culprit here,
+      because it is the one that would not show up as "money owed" on the
+      billing summary.
+- [ ] **P2. Error monitoring.** A 500 in production is currently invisible.
+      Add Sentry (or equivalent) with the request id and workspace id as
+      context, plus an uptime check against `/api/health`.
+- [ ] **P3. Email verification on signup.** Anyone can claim any email
+      address today, and both invites and directory matching rely on email
+      identity. This is the weakest link in the trust model.
+- [ ] **P4. Password reset.** There is no recovery path; a forgotten
+      password means a lost account and lost data.
+- [ ] **P5. Database backups.** A hosted Turso database with no backup is a
+      single point of failure. Enable Turso's point-in-time recovery or
+      schedule periodic dumps.
+- [ ] **P6. Verify a Resend sending domain.** `onboarding@resend.dev` can
+      only deliver to the address on the Resend account, so teammates cannot
+      receive recaps until a domain is verified.
+- [ ] **P7. Custom domain.** `briefline-flame.vercel.app` is not a product
+      domain.
+- [ ] **P8. Legal and SEO pages.** Terms of service, privacy policy, and a
+      contact page; `robots.txt` and `sitemap.xml` for the landing page.
+- [x] **P9. Secrets hygiene.** `TURSO_AUTH_TOKEN`, `TURSO_DATABASE_URL` and
+      `SESSION_SECRET` had been added to the Vercel project as `encrypted`
+      type, which leaves the value readable in the dashboard — unlike the
+      `sensitive` type the user's own credentials used. Fixed: all three
+      were re-added as `sensitive` (write-only, hidden in the dashboard and
+      in `vercel env pull`), the Turso token was **rotated** and the old
+      signing keys invalidated with `turso db tokens invalidate`, so the
+      previously-readable token no longer works (verified: it now answers
+      401). Redeployed and re-verified end to end.
+
+      Note for the future: the Vercel API's `type` field accepts
+      `plain` / `encrypted` / `sensitive` — `encrypted` still shows the
+      value in the dashboard, `sensitive` does not. `secret` is not a valid
+      value.
+
+### Product scope
+
+- [ ] **D1. A real Slack app.** Users currently paste an Incoming Webhook
+      URL. A Slack app with OAuth install would let them connect their
+      workspace and pick channels.
+- [ ] **D2. Export meeting recaps** to Markdown and CSV.
+- [ ] **D3. Search across meetings.** Both are table stakes for a recap tool.
+- [ ] **D4. Billing and subscriptions.** Required before Briefline can take
+      money.
+- [ ] **D5. Landing-page analytics.** There is currently no way to tell
+      whether the marketing page converts.
+- [ ] **D6. Recurring meeting templates.** Notes are pasted by hand every
+      time; a weekly-sync template that pre-fills attendees and history
+      would make the product sticky.
+
 

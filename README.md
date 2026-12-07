@@ -76,6 +76,8 @@ The suite runs on Node's built-in test runner — no separate test framework.
 | `tests/phase-d.test.ts` | Avatars, audit log, scoped API tokens. |
 | `tests/oauth.test.ts` | The Google OAuth flow. |
 | `tests/persistence.test.ts` | That data actually survives a restart — the regression that silently lost every account in production. |
+| `tests/slack-delivery.test.ts` | The webhook URL allowlist, the Block Kit builder, the channel CRUD, and the Slack dispatch. |
+| `tests/smoke.test.ts` | The Vercel serverless entry point (`api/index.ts`) booted on a real HTTP server. |
 | `tests/frontend/*.test.tsx` | The React components: workspace tabs, auth modal, invite redemption, landing page, and the app's session lifecycle. |
 
 Front-end tests render components in a `happy-dom` DOM. The component tree

@@ -1,7 +1,8 @@
 {
-  "name": "react-example",
+  "name": "briefline",
   "private": true,
-  "version": "0.0.0",
+  "version": "0.1.0",
+  "description": "Meeting follow-up automator: parse meeting notes into assigned action items and dispatch recaps via Email or Slack.",
   "type": "module",
   "scripts": {
     "dev": "tsx dev.ts",
@@ -10,8 +11,8 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
-    "test": "node --import tsx --test tests/parser.test.ts tests/auth.test.ts tests/workspace.test.ts tests/profile.test.ts tests/members.test.ts tests/phase-d.test.ts tests/oauth.test.ts tests/persistence.test.ts tests/frontend/app.test.tsx tests/frontend/auth-modal.test.tsx tests/frontend/workspace.test.tsx tests/frontend/invite-redeem.test.tsx tests/frontend/landing.test.tsx",
-    "test:watch": "node --import tsx --test --watch tests/parser.test.ts tests/auth.test.ts tests/workspace.test.ts tests/profile.test.ts tests/members.test.ts tests/phase-d.test.ts tests/oauth.test.ts tests/persistence.test.ts tests/frontend/app.test.tsx tests/frontend/auth-modal.test.tsx tests/frontend/workspace.test.tsx tests/frontend/invite-redeem.test.tsx tests/frontend/landing.test.tsx"
+    "test": "node --import tsx --test tests/parser.test.ts tests/auth.test.ts tests/workspace.test.ts tests/profile.test.ts tests/members.test.ts tests/phase-d.test.ts tests/oauth.test.ts tests/persistence.test.ts tests/slack-delivery.test.ts tests/smoke.test.ts tests/frontend/app.test.tsx tests/frontend/auth-modal.test.tsx tests/frontend/workspace.test.tsx tests/frontend/invite-redeem.test.tsx tests/frontend/landing.test.tsx",
+    "test:watch": "node --import tsx --test --watch tests/parser.test.ts tests/auth.test.ts tests/workspace.test.ts tests/profile.test.ts tests/members.test.ts tests/phase-d.test.ts tests/oauth.test.ts tests/persistence.test.ts tests/slack-delivery.test.ts tests/smoke.test.ts tests/frontend/app.test.tsx tests/frontend/auth-modal.test.tsx tests/frontend/workspace.test.tsx tests/frontend/invite-redeem.test.tsx tests/frontend/landing.test.tsx"
   },
   "engines": {
     "node": ">=20.0.0 <23.0.0"
