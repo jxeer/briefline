@@ -109,6 +109,16 @@ All routes under `/api/` are JSON. Workspace routes require `Authorization: Bear
 
 ## Production deployment
 
+> **Vercel and other serverless platforms are not supported.** Briefline is a
+> stateful server: it writes to `data/briefline.sqlite` (SQLite database) and
+> `data/avatars/<userid>.<ext>` (uploaded avatar files). Serverless filesystems
+> are ephemeral — every cold start would wipe the database and break avatar
+> uploads. The supported targets below all run Briefline as a long-lived
+> process with a persistent volume.
+
+The fastest path is **Fly.io** (free tier, ~5 min from clone to live URL).
+Bare Node and Docker work anywhere you have a Linux host.
+
 ### Docker (any host)
 
 The included `Dockerfile` is a multi-stage build that produces a small production image. Build and run:
