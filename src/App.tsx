@@ -2,15 +2,17 @@ import { useEffect, useState } from 'react';
 import { AuthModal } from './components/AuthModal';
 import { LandingWebsite } from './components/LandingWebsite';
 import { Workspace } from './components/Workspace';
-import type { User } from './types';
+import type { User, WorkspaceMembership } from './types';
 
 const STORAGE_KEY = 'briefline.session.v1';
 
-// Persisted session shape: { user, token }. We keep both so the workspace
-// can render immediately on mount while /api/auth/me re-validates the token.
+// Persisted session shape: { user, token, activeWorkspaceId }. We keep all
+// three so the workspace can rehydrate immediately on mount while
+// /api/auth/me re-validates the token and /api/workspaces refreshes the list.
 interface PersistedSession {
   user: User;
   token: string;
+  activeWorkspaceId?: string;
 }
 
 function readPersistedSession(): PersistedSession | null {
@@ -19,7 +21,12 @@ function readPersistedSession(): PersistedSession | null {
     if (!raw) return null;
     const parsed = JSON.parse(raw) as Partial<PersistedSession>;
     if (!parsed?.user || !parsed?.token) return null;
-    return { user: parsed.user, token: parsed.token };
+    return {
+      user: parsed.user,
+      token: parsed.token,
+      activeWorkspaceId:
+        typeof parsed.activeWorkspaceId === 'string' ? parsed.activeWorkspaceId : undefined,
+    };
   } catch {
     return null;
   }
@@ -41,6 +48,10 @@ export default function App() {
   const initial = readPersistedSession();
   const [user, setUser] = useState<User | null>(initial?.user ?? null);
   const [token, setToken] = useState<string>(initial?.token ?? '');
+  const [workspaces, setWorkspaces] = useState<WorkspaceMembership[]>([]);
+  const [activeWorkspaceId, setActiveWorkspaceId] = useState<string | null>(
+    initial?.activeWorkspaceId ?? null
+  );
   // Re-hydrating is true on first render when we have a persisted session;
   // we use it to skip the landing page and jump straight to the workspace
   // while /api/auth/me confirms the token is still valid.
@@ -50,29 +61,43 @@ export default function App() {
   const [sandboxDraftNotes, setSandboxDraftNotes] = useState<string | undefined>(undefined);
 
   // On mount, if we restored a session from localStorage, validate the token
-  // against /api/auth/me. On 401 we drop the stale session and fall back to
-  // the landing page; on success we stay in the workspace.
+  // against /api/auth/me and refresh the workspace list. On 401 we drop the
+  // stale session and fall back to the landing page; on success we stay in
+  // the workspace.
   useEffect(() => {
     if (!initial) return;
     let cancelled = false;
     (async () => {
       try {
-        const res = await fetch('/api/auth/me', {
-          headers: { Authorization: `Bearer ${initial.token}` },
-        });
+        const [meRes, wsRes] = await Promise.all([
+          fetch('/api/auth/me', { headers: { Authorization: `Bearer ${initial.token}` } }),
+          fetch('/api/workspaces', { headers: { Authorization: `Bearer ${initial.token}` } }),
+        ]);
         if (cancelled) return;
-        if (res.status === 401) {
+        if (meRes.status === 401) {
           writePersistedSession(null);
           setUser(null);
           setToken('');
+          setWorkspaces([]);
+          setActiveWorkspaceId(null);
           setView('website');
           return;
         }
-        if (!res.ok) return;
-        const data = (await res.json()) as { user?: User };
-        if (cancelled || !data.user) return;
-        // Server is the source of truth for user fields.
-        setUser(data.user);
+        if (!meRes.ok) return;
+        const meData = (await meRes.json()) as { user?: User };
+        if (cancelled || !meData.user) return;
+        setUser(meData.user);
+        if (wsRes.ok) {
+          const wsData = (await wsRes.json()) as { workspaces?: WorkspaceMembership[] };
+          const list = wsData.workspaces ?? [];
+          setWorkspaces(list);
+          // Reconcile activeWorkspaceId: keep persisted choice if still a
+          // member, otherwise fall back to the first (oldest) workspace.
+          setActiveWorkspaceId((current) => {
+            if (current && list.some((w) => w.id === current)) return current;
+            return list[0]?.id ?? null;
+          });
+        }
       } catch {
         // Network error — keep restored session; Workspace will retry.
       } finally {
@@ -83,6 +108,38 @@ export default function App() {
       cancelled = true;
     };
   }, []); // intentional: run once on mount only
+
+  // Fetch the workspace list whenever a new session token lands (after
+  // signup / login). The active workspace falls back to the first one.
+  useEffect(() => {
+    if (!token || !user) return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const res = await fetch('/api/workspaces', {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (!res.ok || cancelled) return;
+        const data = (await res.json()) as { workspaces?: WorkspaceMembership[] };
+        const list = data.workspaces ?? [];
+        setWorkspaces(list);
+        setActiveWorkspaceId((current) => current && list.some((w) => w.id === current)
+          ? current
+          : list[0]?.id ?? null);
+      } catch {
+        // ignore — Workspace tab will surface its own load failure
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [token, user]);
+
+  // Persist activeWorkspaceId alongside the rest of the session.
+  useEffect(() => {
+    if (!user || !token) return;
+    writePersistedSession({ user, token, activeWorkspaceId: activeWorkspaceId ?? undefined });
+  }, [user, token, activeWorkspaceId]);
 
   function handleAuthSuccess(loggedInUser: User, sessionToken: string) {
     setUser(loggedInUser);
@@ -102,9 +159,26 @@ export default function App() {
   function handleSignOut() {
     setUser(null);
     setToken('');
+    setWorkspaces([]);
+    setActiveWorkspaceId(null);
     writePersistedSession(null);
     setSandboxDraftNotes(undefined);
     setView('website');
+  }
+
+  function handleWorkspacesChanged(next: WorkspaceMembership[]): void {
+    setWorkspaces(next);
+    setActiveWorkspaceId((current) => current && next.some((w) => w.id === current)
+      ? current
+      : next[0]?.id ?? null);
+  }
+
+  function handleActiveWorkspaceChanged(nextId: string): void {
+    setActiveWorkspaceId(nextId);
+  }
+
+  function handleUserUpdated(nextUser: User): void {
+    setUser(nextUser);
   }
 
   return (
@@ -113,9 +187,14 @@ export default function App() {
         <Workspace
           user={user}
           token={token}
+          workspaces={workspaces}
+          activeWorkspaceId={activeWorkspaceId}
           initialDraftNotes={sandboxDraftNotes}
           onBackToWebsite={() => setView('website')}
           onSignOut={handleSignOut}
+          onWorkspacesChanged={handleWorkspacesChanged}
+          onActiveWorkspaceChanged={handleActiveWorkspaceChanged}
+          onUserUpdated={handleUserUpdated}
         />
       ) : (
         <LandingWebsite

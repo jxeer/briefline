@@ -8,9 +8,13 @@ import {
   addAttendee,
   addDeliveryLog,
   addSlackChannel,
+  changeOwnPassword,
   createSessionToken,
   createUser,
+  createWorkspace,
   deleteMeeting,
+  deleteOwnAccount,
+  deleteWorkspace,
   findUserByEmail,
   findUserById,
   getMeeting,
@@ -23,8 +27,10 @@ import {
   listWorkspacesForUser,
   removeAttendee,
   removeSlackChannel,
+  renameWorkspace,
   saveMeeting,
   toPublicUser,
+  updateOwnProfile,
   verifyPassword,
   verifySessionToken,
   type ActionItem,
@@ -198,10 +204,104 @@ async function startServer(): Promise<Express> {
     });
   });
 
+  // B.1 — update own profile (name + optional email change).
+  app.patch('/api/auth/me', requireAuth, (req: AuthedRequest, res) => {
+    const body = req.body || {};
+    const result = updateOwnProfile(req.authUser!.id, {
+      name: typeof body.name === 'string' ? body.name : undefined,
+      email: typeof body.email === 'string' ? body.email : undefined,
+      currentPassword:
+        typeof body.currentPassword === 'string' ? body.currentPassword : undefined,
+    });
+    if (!result.ok) {
+      res.status(400).json({ error: result.error });
+      return;
+    }
+    res.json({ user: result.user });
+  });
+
+  // B.2 — change own password.
+  app.post('/api/auth/change-password', requireAuth, (req: AuthedRequest, res) => {
+    const body = req.body || {};
+    const currentPassword = typeof body.currentPassword === 'string' ? body.currentPassword : '';
+    const newPassword = typeof body.newPassword === 'string' ? body.newPassword : '';
+    if (!currentPassword || !newPassword) {
+      res.status(400).json({ error: 'Both currentPassword and newPassword are required.' });
+      return;
+    }
+    const result = changeOwnPassword(req.authUser!.id, currentPassword, newPassword);
+    if (!result.ok) {
+      res.status(400).json({ error: result.error });
+      return;
+    }
+    res.json({ ok: true });
+  });
+
+  // B.3 — delete own account. Requires confirm='DELETE' for idempotency.
+  app.delete('/api/auth/me', requireAuth, (req: AuthedRequest, res) => {
+    const confirm =
+      typeof (req.body ?? {}).confirm === 'string'
+        ? (req.body as { confirm: string }).confirm
+        : '';
+    if (confirm !== 'DELETE') {
+      res.status(400).json({ error: "Send { confirm: 'DELETE' } to confirm account deletion." });
+      return;
+    }
+    const result = deleteOwnAccount(req.authUser!.id);
+    res.json(result);
+  });
+
   // Workspace discovery (Phase A): list workspaces the caller belongs to.
   app.get('/api/workspaces', requireAuth, (req: AuthedRequest, res) => {
     const workspaces = listWorkspacesForUser(req.authUser!.id);
     res.json({ workspaces });
+  });
+
+  // Create a new workspace for the current user (Owner role).
+  app.post('/api/workspaces', requireAuth, (req: AuthedRequest, res) => {
+    const name =
+      typeof req.body?.name === 'string'
+        ? req.body.name
+        : typeof req.body?.workspaceName === 'string'
+        ? req.body.workspaceName
+        : '';
+    const result = createWorkspace(req.authUser!.id, name);
+    if ('error' in result) {
+      res.status(400).json({ error: result.error });
+      return;
+    }
+    res.status(201).json({ workspace: result });
+  });
+
+  // B.4 — rename a workspace (Owner or Admin).
+  app.patch('/api/workspaces/:id', requireAuth, (req: AuthedRequest, res) => {
+    const name = typeof req.body?.name === 'string' ? req.body.name : '';
+    const result = renameWorkspace(req.params.id, req.authUser!.id, name);
+    if (!result.ok) {
+      const status = result.error === 'Workspace not found.' ? 404 : 400;
+      res.status(status).json({ error: result.error });
+      return;
+    }
+    res.json({ name: result.name });
+  });
+
+  // B.5 — delete a workspace (Owner only). Cascades all scoped data.
+  app.delete('/api/workspaces/:id', requireAuth, (req: AuthedRequest, res) => {
+    const confirm =
+      typeof (req.body ?? {}).confirm === 'string'
+        ? (req.body as { confirm: string }).confirm
+        : '';
+    if (confirm !== 'DELETE') {
+      res.status(400).json({ error: "Send { confirm: 'DELETE' } to confirm workspace deletion." });
+      return;
+    }
+    const result = deleteWorkspace(req.params.id, req.authUser!.id);
+    if (!result.ok) {
+      const status = result.error === 'Workspace not found.' ? 404 : 403;
+      res.status(status).json({ error: result.error });
+      return;
+    }
+    res.json({ ok: true });
   });
 
   // Authenticated parsing route (supports 'ai' via Gemini or 'rules' deterministic parser)

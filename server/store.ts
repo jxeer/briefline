@@ -692,3 +692,188 @@ export function addDeliveryLog(
     createdAt: now,
   };
 }
+
+// ---------------------------------------------------------------------------
+// Profile + workspace management (Phase B).
+// All mutating operations are atomic — a failed step rolls back the whole
+// transaction so we never leave half-changed users or orphaned memberships.
+// ---------------------------------------------------------------------------
+
+export interface UpdateOwnProfileInput {
+  name?: string;
+  email?: string;
+  currentPassword?: string;
+}
+
+/** Update own name and/or email. Email change requires the current password. */
+export function updateOwnProfile(
+  userId: string,
+  input: UpdateOwnProfileInput
+): { ok: true; user: PublicUser } | { ok: false; error: string } {
+  const db = getDb();
+  const current = findUserById(userId);
+  if (!current) return { ok: false, error: 'Account not found.' };
+
+  const nextName =
+    typeof input.name === 'string' ? input.name.trim() : current.name;
+  const nextEmail =
+    typeof input.email === 'string' && input.email.trim().length > 0
+      ? input.email.trim().toLowerCase()
+      : current.email;
+
+  if (nextName.length < 2 || nextName.length > 80) {
+    return { ok: false, error: 'Name must be 2–80 characters.' };
+  }
+
+  if (nextEmail !== current.email) {
+    if (!input.currentPassword || !verifyPassword(input.currentPassword, current.passwordHash)) {
+      return { ok: false, error: 'Current password is required to change email.' };
+    }
+    const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+    if (!EMAIL_REGEX.test(nextEmail) || nextEmail.length > 160) {
+      return { ok: false, error: 'Enter a valid email address.' };
+    }
+    const collision = findUserByEmail(nextEmail);
+    if (collision && collision.id !== userId) {
+      return { ok: false, error: 'That email is already in use.' };
+    }
+  }
+
+  db.prepare('UPDATE users SET name = ?, email = ? WHERE id = ?').run(nextName, nextEmail, userId);
+  const updated = findUserById(userId);
+  if (!updated) return { ok: false, error: 'Update did not persist.' };
+  return { ok: true, user: toPublicUser(updated) };
+}
+
+export function changeOwnPassword(
+  userId: string,
+  currentPassword: string,
+  newPassword: string
+): { ok: true } | { ok: false; error: string } {
+  const user = findUserById(userId);
+  if (!user) return { ok: false, error: 'Account not found.' };
+  if (!verifyPassword(currentPassword, user.passwordHash)) {
+    return { ok: false, error: 'Current password is incorrect.' };
+  }
+  if (newPassword.length < 6 || newPassword.length > 128) {
+    return { ok: false, error: 'New password must be at least 6 characters.' };
+  }
+  const next = hashPassword(newPassword);
+  getDb().prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(next, userId);
+  return { ok: true };
+}
+
+/**
+ * Delete the user account. Cascades as follows:
+ *  - For each workspace where the user is the SOLE owner, drop the workspace
+ *    (which cascades attendees / meetings / channels / logs).
+ *  - For each workspace where other owners / admins / members remain, drop
+ *    only this user's membership row.
+ *  - The users row is removed last.
+ */
+export function deleteOwnAccount(userId: string): { ok: true; deletedWorkspaces: string[] } {
+  const db = getDb();
+  const deletedWorkspaces: string[] = [];
+
+  const tx = db.transaction(() => {
+    const memberships = db
+      .prepare(
+        `SELECT workspace_id, role FROM workspace_members WHERE user_id = ?`
+      )
+      .all(userId) as Array<{ workspace_id: string; role: Role }>;
+
+    for (const m of memberships) {
+      if (m.role === 'owner') {
+        const otherOwners = db
+          .prepare(
+            `SELECT COUNT(*) AS n FROM workspace_members
+              WHERE workspace_id = ? AND role = 'owner' AND user_id != ?`
+          )
+          .get(m.workspace_id, userId) as { n: number };
+        if (otherOwners.n === 0) {
+          // Last owner: delete the workspace; ON DELETE CASCADE drops attendees
+          // / meetings / slack channels / delivery logs / audit_log entries.
+          db.prepare('DELETE FROM workspaces WHERE id = ?').run(m.workspace_id);
+          deletedWorkspaces.push(m.workspace_id);
+          continue;
+        }
+      }
+      // Not the last owner (or not an owner at all): just remove this member.
+      db.prepare(
+        'DELETE FROM workspace_members WHERE workspace_id = ? AND user_id = ?'
+      ).run(m.workspace_id, userId);
+    }
+
+    db.prepare('DELETE FROM users WHERE id = ?').run(userId);
+  });
+  tx();
+  return { ok: true, deletedWorkspaces };
+}
+
+/**
+ * Create a new workspace and add the caller as its sole Owner.
+ * Membership is created alongside the workspace so the caller can immediately
+ * use it. Returns the new workspace's id, name, and role.
+ */
+export function createWorkspace(
+  userId: string,
+  workspaceName: string
+): WorkspaceMembership | { error: string } {
+  const trimmed = workspaceName.trim();
+  if (trimmed.length < 1 || trimmed.length > 80) {
+    return { error: 'Workspace name must be 1–80 characters.' };
+  }
+  const db = getDb();
+  const workspaceId = `wrk_${crypto.randomUUID().slice(0, 10)}`;
+  const now = new Date().toISOString();
+  const tx = db.transaction(() => {
+    db.prepare('INSERT INTO workspaces (id, name, created_at) VALUES (?, ?, ?)').run(
+      workspaceId,
+      trimmed,
+      now
+    );
+    db.prepare(
+      `INSERT INTO workspace_members (workspace_id, user_id, role, joined_at)
+       VALUES (?, ?, 'owner', ?)`
+    ).run(workspaceId, userId, now);
+  });
+  tx();
+  return { id: workspaceId, name: trimmed, role: 'owner', joinedAt: now };
+}
+
+/** Rename a workspace. Owner or Admin only. */
+export function renameWorkspace(
+  workspaceId: string,
+  actorUserId: string,
+  newName: string
+): { ok: true; name: string } | { ok: false; error: string } {
+  const trimmed = newName.trim();
+  if (trimmed.length < 1 || trimmed.length > 80) {
+    return { ok: false, error: 'Workspace name must be 1–80 characters.' };
+  }
+  const role = getWorkspaceMembership(actorUserId, workspaceId)?.role;
+  if (!role) return { ok: false, error: 'Workspace not found.' };
+  if (role !== 'owner' && role !== 'admin') {
+    return { ok: false, error: 'Only Owners or Admins can rename a workspace.' };
+  }
+  getDb().prepare('UPDATE workspaces SET name = ? WHERE id = ?').run(trimmed, workspaceId);
+  return { ok: true, name: trimmed };
+}
+
+/**
+ * Delete a workspace and all of its scoped data. Owner only.
+ * The delete cascades via FK ON DELETE CASCADE on attendees / meetings /
+ * slack_channels / delivery_logs / audit_log entries.
+ */
+export function deleteWorkspace(
+  workspaceId: string,
+  actorUserId: string
+): { ok: true } | { ok: false; error: string } {
+  const role = getWorkspaceMembership(actorUserId, workspaceId)?.role;
+  if (!role) return { ok: false, error: 'Workspace not found.' };
+  if (role !== 'owner') {
+    return { ok: false, error: 'Only the workspace Owner can delete it.' };
+  }
+  getDb().prepare('DELETE FROM workspaces WHERE id = ?').run(workspaceId);
+  return { ok: true };
+}

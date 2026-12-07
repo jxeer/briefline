@@ -20,6 +20,9 @@ import {
   Check,
   AlertCircle,
   Globe,
+  ChevronDown,
+  Lock,
+  Pencil,
 } from 'lucide-react';
 import type {
   ActionItem,
@@ -31,17 +34,24 @@ import type {
   Priority,
   SlackChannel,
   User,
+  WorkspaceMembership,
+  WorkspaceRole,
 } from '../types';
 
 interface WorkspaceProps {
   user: User;
   token: string;
+  workspaces: WorkspaceMembership[];
+  activeWorkspaceId: string | null;
   initialDraftNotes?: string;
   onBackToWebsite: () => void;
   onSignOut: () => void;
+  onWorkspacesChanged: (next: WorkspaceMembership[]) => void;
+  onActiveWorkspaceChanged: (nextId: string) => void;
+  onUserUpdated: (next: User) => void;
 }
 
-type WorkspaceTab = 'builder' | 'meetings' | 'team' | 'channels';
+type WorkspaceTab = 'builder' | 'meetings' | 'team' | 'channels' | 'settings';
 type DeliveryTab = 'email' | 'slack' | 'both';
 
 const PRESET_MEETINGS: Array<{ label: string; title: string; notes: string }> = [
@@ -78,9 +88,14 @@ Action: Elena Rostova will schedule the weekly Tuesday implementation review sta
 export function Workspace({
   user,
   token,
+  workspaces,
+  activeWorkspaceId,
   initialDraftNotes,
   onBackToWebsite,
   onSignOut,
+  onWorkspacesChanged,
+  onActiveWorkspaceChanged,
+  onUserUpdated,
 }: WorkspaceProps) {
   const [activeTab, setActiveTab] = useState<WorkspaceTab>('builder');
 
@@ -149,16 +164,67 @@ export function Workspace({
     [token]
   );
 
+  // Builds a workspace-scoped URL for API calls. Server reads `?workspace=`
+  // first, falling back to the user's default workspace if absent. When no
+  // workspace is active (initial empty state), falls through to the default.
+  const wsUrl = useCallback(
+    (path: string): string => {
+      if (!activeWorkspaceId) return path;
+      const sep = path.includes('?') ? '&' : '?';
+      return `${path}${sep}workspace=${encodeURIComponent(activeWorkspaceId)}`;
+    },
+    [activeWorkspaceId]
+  );
+
+  // Settings tab form state
+  const [profileName, setProfileName] = useState(user.name);
+  const [profileEmail, setProfileEmail] = useState(user.email);
+  const [profileCurrentPw, setProfileCurrentPw] = useState('');
+  const [profileSaving, setProfileSaving] = useState(false);
+  const [profileNotice, setProfileNotice] = useState('');
+  const [profileError, setProfileError] = useState('');
+  const [workspaceNameEdit, setWorkspaceNameEdit] = useState('');
+  const [workspaceRenaming, setWorkspaceRenaming] = useState(false);
+  const [workspaceRenameError, setWorkspaceRenameError] = useState('');
+  const [pwCurrent, setPwCurrent] = useState('');
+  const [pwNext, setPwNext] = useState('');
+  const [pwSaving, setPwSaving] = useState(false);
+  const [pwNotice, setPwNotice] = useState('');
+  const [pwError, setPwError] = useState('');
+  const [deleteConfirm, setDeleteConfirm] = useState('');
+  const [deleteAccountBusy, setDeleteAccountBusy] = useState(false);
+  const [deleteAccountError, setDeleteAccountError] = useState('');
+  const [deleteWorkspaceConfirm, setDeleteWorkspaceConfirm] = useState('');
+  const [deleteWorkspaceBusy, setDeleteWorkspaceBusy] = useState(false);
+  const [deleteWorkspaceError, setDeleteWorkspaceError] = useState('');
+  const [newWorkspaceName, setNewWorkspaceName] = useState('');
+  const [newWorkspaceBusy, setNewWorkspaceBusy] = useState(false);
+  const [newWorkspaceError, setNewWorkspaceError] = useState('');
+  const [workspaceMenuOpen, setWorkspaceMenuOpen] = useState(false);
+
+  const activeWorkspace = workspaces.find((w) => w.id === activeWorkspaceId);
+  const role: WorkspaceRole | null = activeWorkspace?.role ?? null;
+  const canManageWorkspace = role === 'owner' || role === 'admin';
+  const isOwner = role === 'owner';
+
+  // Keep the profile form in sync with the upstream user (e.g., after save
+  // or after rehydration on mount). Without this, stale typed values would
+  // re-render the form on every user change.
+  useEffect(() => {
+    setProfileName(user.name);
+    setProfileEmail(user.email);
+  }, [user.id, user.name, user.email]);
+
   const loadWorkspaceData = useCallback(async () => {
     setLoadingWorkspace(true);
     setGlobalError('');
     try {
       const [meRes, attRes, mtgRes, slkRes, logRes] = await Promise.all([
         fetch('/api/auth/me', { headers: { Authorization: `Bearer ${token}` } }),
-        fetch('/api/attendees', { headers: { Authorization: `Bearer ${token}` } }),
-        fetch('/api/meetings', { headers: { Authorization: `Bearer ${token}` } }),
-        fetch('/api/slack-channels', { headers: { Authorization: `Bearer ${token}` } }),
-        fetch('/api/delivery-logs', { headers: { Authorization: `Bearer ${token}` } }),
+        fetch(wsUrl('/api/attendees'), { headers: { Authorization: `Bearer ${token}` } }),
+        fetch(wsUrl('/api/meetings'), { headers: { Authorization: `Bearer ${token}` } }),
+        fetch(wsUrl('/api/slack-channels'), { headers: { Authorization: `Bearer ${token}` } }),
+        fetch(wsUrl('/api/delivery-logs'), { headers: { Authorization: `Bearer ${token}` } }),
       ]);
 
       if (meRes.status === 401) {
@@ -201,11 +267,30 @@ export function Workspace({
     } finally {
       setLoadingWorkspace(false);
     }
-  }, [initialDraftNotes, onSignOut, token]);
+  }, [initialDraftNotes, onSignOut, token, wsUrl]);
 
   useEffect(() => {
     void loadWorkspaceData();
   }, [loadWorkspaceData]);
+
+  // When the user switches workspaces, wipe per-workspace state so we don't
+  // briefly flash the previous workspace's data while the new fetch lands.
+  useEffect(() => {
+    setAttendees([]);
+    setMeetings([]);
+    setSlackChannels([]);
+    setDeliveryLogs([]);
+    setSelectedSlackId('');
+    setActionItems([]);
+    setSummary('');
+    setEditingMeetingId(undefined);
+    setEmailPayloads([]);
+    setSlackResult(null);
+    setEmailResultMessage('');
+    // workspaceNameEdit syncs with the new active workspace name.
+    const w = workspaces.find((x) => x.id === activeWorkspaceId);
+    setWorkspaceNameEdit(w?.name ?? '');
+  }, [activeWorkspaceId, workspaces]);
 
   // If initialDraftNotes was passed from landing sandbox, auto-run rule parser once loaded
   useEffect(() => {
@@ -225,7 +310,7 @@ export function Workspace({
     setEmailResultMessage('');
 
     try {
-      const res = await fetch('/api/parse-notes', {
+      const res = await fetch(wsUrl('/api/parse-notes'), {
         method: 'POST',
         headers: authHeaders,
         body: JSON.stringify({
@@ -257,7 +342,7 @@ export function Workspace({
     setSavingMeeting(true);
     setSaveNotice('');
     try {
-      const res = await fetch('/api/meetings', {
+      const res = await fetch(wsUrl('/api/meetings'), {
         method: 'POST',
         headers: authHeaders,
         body: JSON.stringify({
@@ -431,7 +516,7 @@ export function Workspace({
     setSendingSlack(true);
     try {
       const savedId = await handleSaveMeeting();
-      const res = await fetch('/api/deliver/slack', {
+      const res = await fetch(wsUrl('/api/deliver/slack'), {
         method: 'POST',
         headers: authHeaders,
         body: JSON.stringify({
@@ -474,7 +559,7 @@ export function Workspace({
     setSendingEmail(true);
     try {
       const savedId = await handleSaveMeeting();
-      const res = await fetch('/api/deliver/email', {
+      const res = await fetch(wsUrl('/api/deliver/email'), {
         method: 'POST',
         headers: authHeaders,
         body: JSON.stringify({
@@ -538,7 +623,7 @@ export function Workspace({
     setAttError('');
     setAddingAtt(true);
     try {
-      const res = await fetch('/api/attendees', {
+      const res = await fetch(wsUrl('/api/attendees'), {
         method: 'POST',
         headers: authHeaders,
         body: JSON.stringify({
@@ -581,7 +666,7 @@ export function Workspace({
     setSlkError('');
     setAddingSlk(true);
     try {
-      const res = await fetch('/api/slack-channels', {
+      const res = await fetch(wsUrl('/api/slack-channels'), {
         method: 'POST',
         headers: authHeaders,
         body: JSON.stringify({
@@ -638,6 +723,7 @@ export function Workspace({
     meetings: 'Meeting History',
     team: 'Team Directory',
     channels: 'Delivery Channels & Logs',
+    settings: 'Account & Workspace Settings',
   };
 
   return (
@@ -663,9 +749,13 @@ export function Workspace({
           <div className="p-3">
             <div className="px-2.5 py-2 mb-2">
               <div className="text-xs font-semibold text-neutral-900 truncate">
-                {user.workspaceName}
+                {user.name}
               </div>
               <div className="text-xs text-neutral-500 truncate">{user.email}</div>
+              <div className="text-[10px] font-mono uppercase text-neutral-400 mt-1 truncate">
+                {activeWorkspace?.name ?? user.workspaceName}
+                {role ? ` · ${role}` : ''}
+              </div>
             </div>
 
             <nav className="flex lg:flex-col gap-1 overflow-x-auto pb-1 lg:pb-0">
@@ -731,6 +821,21 @@ export function Workspace({
                   {deliveryLogs.length}
                 </span>
               </button>
+
+              <button
+                type="button"
+                onClick={() => setActiveTab('settings')}
+                className={`flex items-center justify-between gap-2.5 px-3 py-2 text-xs font-medium rounded-lg transition-colors whitespace-nowrap shrink-0 ${
+                  activeTab === 'settings'
+                    ? 'bg-[#1D4ED8]/10 text-[#1D4ED8]'
+                    : 'text-neutral-600 hover:bg-neutral-100 hover:text-neutral-900'
+                }`}
+              >
+                <span className="flex items-center gap-2.5">
+                  <Lock className="w-4 h-4 shrink-0" />
+                  <span>Settings</span>
+                </span>
+              </button>
             </nav>
           </div>
         </div>
@@ -752,7 +857,112 @@ export function Workspace({
         {/* Top Breadcrumb Header */}
         <header className="h-16 px-6 bg-white border-b border-neutral-200 flex items-center justify-between gap-4 shrink-0">
           <div className="flex items-center gap-2 text-sm min-w-0">
-            <span className="text-neutral-500 truncate">{user.workspaceName}</span>
+            {/* Workspace switcher: shows the current workspace name and
+                opens a dropdown of every workspace the user belongs to,
+                plus a "Create new workspace" action. */}
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => setWorkspaceMenuOpen((v) => !v)}
+                className="inline-flex items-center gap-1.5 px-2 py-1 text-sm text-neutral-700 hover:bg-neutral-100 rounded-md transition-colors max-w-[260px]"
+                aria-haspopup="menu"
+                aria-expanded={workspaceMenuOpen}
+              >
+                <span className="truncate font-medium">
+                  {activeWorkspace?.name ?? user.workspaceName}
+                </span>
+                <ChevronDown className="w-3.5 h-3.5 shrink-0" />
+              </button>
+              {workspaceMenuOpen && (
+                <>
+                  {/* Backdrop catches outside clicks. */}
+                  <div
+                    className="fixed inset-0 z-10"
+                    onClick={() => setWorkspaceMenuOpen(false)}
+                  />
+                  <div className="absolute left-0 top-full mt-1 z-20 w-72 bg-white border border-neutral-200 rounded-lg shadow-lg overflow-hidden">
+                    <div className="px-3 py-2 text-[10px] uppercase tracking-wide text-neutral-500 font-medium bg-neutral-50 border-b border-neutral-200">
+                      Your Workspaces
+                    </div>
+                    <ul className="max-h-72 overflow-y-auto">
+                      {workspaces.map((w) => (
+                        <li key={w.id}>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              onActiveWorkspaceChanged(w.id);
+                              setActiveTab('builder');
+                              setWorkspaceMenuOpen(false);
+                            }}
+                            className={`w-full text-left px-3 py-2 text-xs flex items-center justify-between hover:bg-neutral-50 transition-colors ${
+                              w.id === activeWorkspaceId
+                                ? 'bg-[#1D4ED8]/5 text-[#1D4ED8]'
+                                : 'text-neutral-700'
+                            }`}
+                          >
+                            <span className="truncate">{w.name}</span>
+                            <span className="ml-2 px-1.5 py-0.5 text-[10px] font-medium uppercase rounded bg-neutral-100 text-neutral-600">
+                              {w.role}
+                            </span>
+                          </button>
+                        </li>
+                      ))}
+                    </ul>
+                    <div className="border-t border-neutral-200 p-2 bg-neutral-50">
+                      <div className="flex items-center gap-1.5">
+                        <input
+                          type="text"
+                          value={newWorkspaceName}
+                          onChange={(e) => setNewWorkspaceName(e.target.value)}
+                          placeholder="New workspace name"
+                          maxLength={80}
+                          className="flex-1 px-2 py-1 text-xs bg-white border border-neutral-300 rounded-md focus:outline-none focus:border-[#1D4ED8]"
+                        />
+                        <button
+                          type="button"
+                          disabled={newWorkspaceBusy || newWorkspaceName.trim().length === 0}
+                          onClick={async () => {
+                            setNewWorkspaceBusy(true);
+                            setNewWorkspaceError('');
+                            try {
+                              const r = await fetch('/api/workspaces', {
+                                method: 'POST',
+                                headers: authHeaders,
+                                body: JSON.stringify({ name: newWorkspaceName }),
+                              });
+                              const data = (await r.json()) as {
+                                workspace?: WorkspaceMembership;
+                                error?: string;
+                              };
+                              if (!r.ok || !data.workspace) {
+                                setNewWorkspaceError(data.error || 'Could not create workspace.');
+                                return;
+                              }
+                              const next = [...workspaces, data.workspace];
+                              onWorkspacesChanged(next);
+                              onActiveWorkspaceChanged(data.workspace.id);
+                              setNewWorkspaceName('');
+                              setWorkspaceMenuOpen(false);
+                              setActiveTab('builder');
+                            } catch {
+                              setNewWorkspaceError('Network error while creating workspace.');
+                            } finally {
+                              setNewWorkspaceBusy(false);
+                            }
+                          }}
+                          className="px-2 py-1 text-xs font-semibold text-white bg-[#1D4ED8] hover:bg-[#1E40AF] disabled:opacity-60 rounded-md whitespace-nowrap"
+                        >
+                          {newWorkspaceBusy ? '...' : 'Create'}
+                        </button>
+                      </div>
+                      {newWorkspaceError && (
+                        <p className="mt-1 text-[10px] text-red-700">{newWorkspaceError}</p>
+                      )}
+                    </div>
+                  </div>
+                </>
+              )}
+            </div>
             <span className="text-neutral-300" aria-hidden="true">
               /
             </span>
@@ -808,7 +1018,74 @@ export function Workspace({
             </div>
           )}
 
-          {loadingWorkspace ? (
+          {/* Empty-state: the user has no workspaces (e.g., they deleted the
+              last one). Prompt them to create one. */}
+          {!loadingWorkspace && workspaces.length === 0 ? (
+            <div className="max-w-md mx-auto mt-12 bg-white border border-neutral-200 rounded-xl p-8 text-center space-y-4">
+              <div className="w-12 h-12 mx-auto rounded-full bg-[#1D4ED8]/10 flex items-center justify-center">
+                <Users className="w-6 h-6 text-[#1D4ED8]" />
+              </div>
+              <h2 className="font-display text-lg font-bold text-neutral-900">
+                Create your first workspace
+              </h2>
+              <p className="text-sm text-neutral-600">
+                Workspaces hold your meetings, team directory, and Slack destinations.
+                Each workspace is its own little universe.
+              </p>
+              <form
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  setNewWorkspaceBusy(true);
+                  setNewWorkspaceError('');
+                  try {
+                    const r = await fetch('/api/workspaces', {
+                      method: 'POST',
+                      headers: authHeaders,
+                      body: JSON.stringify({ name: newWorkspaceName }),
+                    });
+                    const data = (await r.json()) as {
+                      workspace?: WorkspaceMembership;
+                      error?: string;
+                    };
+                    if (!r.ok || !data.workspace) {
+                      setNewWorkspaceError(data.error || 'Could not create workspace.');
+                      return;
+                    }
+                    onWorkspacesChanged([data.workspace]);
+                    onActiveWorkspaceChanged(data.workspace.id);
+                    setNewWorkspaceName('');
+                  } catch {
+                    setNewWorkspaceError('Network error while creating workspace.');
+                  } finally {
+                    setNewWorkspaceBusy(false);
+                  }
+                }}
+                className="space-y-3"
+              >
+                <input
+                  type="text"
+                  required
+                  value={newWorkspaceName}
+                  onChange={(e) => setNewWorkspaceName(e.target.value)}
+                  placeholder="Workspace name"
+                  maxLength={80}
+                  className="w-full px-3 py-2 text-sm text-neutral-900 bg-white border border-neutral-300 rounded-lg focus:outline-none focus:border-[#1D4ED8]"
+                />
+                {newWorkspaceError && (
+                  <p className="text-xs text-red-700 bg-red-50 border border-red-200 rounded-lg px-3 py-2 text-left">
+                    {newWorkspaceError}
+                  </p>
+                )}
+                <button
+                  type="submit"
+                  disabled={newWorkspaceBusy || newWorkspaceName.trim().length === 0}
+                  className="w-full px-3.5 py-2 text-sm font-semibold text-white bg-[#1D4ED8] hover:bg-[#1E40AF] disabled:opacity-60 rounded-lg"
+                >
+                  {newWorkspaceBusy ? 'Creating...' : 'Create Workspace'}
+                </button>
+              </form>
+            </div>
+          ) : loadingWorkspace ? (
             <div className="space-y-4">
               <div className="h-32 bg-white border border-neutral-200 rounded-xl animate-pulse" />
               <div className="h-64 bg-white border border-neutral-200 rounded-xl animate-pulse" />
@@ -1704,6 +1981,436 @@ export function Workspace({
                     </table>
                   </div>
                 )}
+              </section>
+            </div>
+          ) : activeTab === 'settings' ? (
+            /* Account & Workspace Settings */
+            <div className="space-y-6">
+              {/* Profile section */}
+              <section className="bg-white border border-neutral-200 rounded-xl p-6 space-y-4">
+                <div>
+                  <h2 className="font-display text-base font-bold text-neutral-900">
+                    Profile
+                  </h2>
+                  <p className="text-xs text-neutral-500 mt-0.5">
+                    Update your name and email. Email changes require your current password.
+                  </p>
+                </div>
+                <form
+                  onSubmit={async (e) => {
+                    e.preventDefault();
+                    setProfileSaving(true);
+                    setProfileNotice('');
+                    setProfileError('');
+                    const isEmailChange =
+                      profileEmail.trim().toLowerCase() !== user.email;
+                    try {
+                      const body: Record<string, string> = {
+                        name: profileName,
+                        email: profileEmail,
+                      };
+                      if (isEmailChange) body.currentPassword = profileCurrentPw;
+                      const r = await fetch('/api/auth/me', {
+                        method: 'PATCH',
+                        headers: authHeaders,
+                        body: JSON.stringify(body),
+                      });
+                      const data = (await r.json()) as {
+                        user?: User;
+                        error?: string;
+                      };
+                      if (!r.ok || !data.user) {
+                        setProfileError(data.error || 'Could not save profile.');
+                        return;
+                      }
+                      onUserUpdated(data.user);
+                      setProfileNotice('Saved');
+                      setProfileCurrentPw('');
+                      setTimeout(() => setProfileNotice(''), 2500);
+                    } catch {
+                      setProfileError('Network error while saving profile.');
+                    } finally {
+                      setProfileSaving(false);
+                    }
+                  }}
+                  className="grid grid-cols-1 md:grid-cols-2 gap-3"
+                >
+                  <div className="md:col-span-2">
+                    <label className="block text-xs font-medium text-neutral-700 mb-1">
+                      Full Name
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      minLength={2}
+                      maxLength={80}
+                      value={profileName}
+                      onChange={(e) => setProfileName(e.target.value)}
+                      className="w-full px-3 py-2 text-sm text-neutral-900 bg-white border border-neutral-300 rounded-lg focus:outline-none focus:border-[#1D4ED8]"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-neutral-700 mb-1">
+                      Email
+                    </label>
+                    <input
+                      type="email"
+                      required
+                      value={profileEmail}
+                      onChange={(e) => setProfileEmail(e.target.value)}
+                      className="w-full px-3 py-2 text-sm text-neutral-900 bg-white border border-neutral-300 rounded-lg focus:outline-none focus:border-[#1D4ED8]"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-neutral-700 mb-1">
+                      Current password{' '}
+                      {profileEmail.trim().toLowerCase() === user.email ? (
+                        <span className="text-neutral-400">(only for email change)</span>
+                      ) : (
+                        <span className="text-red-600">(required)</span>
+                      )}
+                    </label>
+                    <input
+                      type="password"
+                      value={profileCurrentPw}
+                      onChange={(e) => setProfileCurrentPw(e.target.value)}
+                      autoComplete="current-password"
+                      className="w-full px-3 py-2 text-sm text-neutral-900 bg-white border border-neutral-300 rounded-lg focus:outline-none focus:border-[#1D4ED8]"
+                    />
+                  </div>
+                  {profileError && (
+                    <p className="md:col-span-2 text-xs text-red-700 bg-red-50 border border-red-200 rounded-lg px-3 py-2">
+                      {profileError}
+                    </p>
+                  )}
+                  {profileNotice && (
+                    <p className="md:col-span-2 text-xs text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-lg px-3 py-2">
+                      {profileNotice}
+                    </p>
+                  )}
+                  <div className="md:col-span-2 flex justify-end">
+                    <button
+                      type="submit"
+                      disabled={profileSaving}
+                      className="px-3.5 py-2 text-xs font-semibold text-white bg-[#1D4ED8] hover:bg-[#1E40AF] disabled:opacity-60 rounded-lg"
+                    >
+                      {profileSaving ? 'Saving...' : 'Save Profile'}
+                    </button>
+                  </div>
+                </form>
+              </section>
+
+              {/* Change Password section */}
+              <section className="bg-white border border-neutral-200 rounded-xl p-6 space-y-4">
+                <div>
+                  <h2 className="font-display text-base font-bold text-neutral-900">
+                    Change Password
+                  </h2>
+                  <p className="text-xs text-neutral-500 mt-0.5">
+                    Use at least 6 characters. You'll stay signed in on this device.
+                  </p>
+                </div>
+                <form
+                  onSubmit={async (e) => {
+                    e.preventDefault();
+                    setPwSaving(true);
+                    setPwNotice('');
+                    setPwError('');
+                    try {
+                      const r = await fetch('/api/auth/change-password', {
+                        method: 'POST',
+                        headers: authHeaders,
+                        body: JSON.stringify({
+                          currentPassword: pwCurrent,
+                          newPassword: pwNext,
+                        }),
+                      });
+                      const data = (await r.json()) as { error?: string };
+                      if (!r.ok) {
+                        setPwError(data.error || 'Could not change password.');
+                        return;
+                      }
+                      setPwNotice('Password updated.');
+                      setPwCurrent('');
+                      setPwNext('');
+                      setTimeout(() => setPwNotice(''), 2500);
+                    } catch {
+                      setPwError('Network error while changing password.');
+                    } finally {
+                      setPwSaving(false);
+                    }
+                  }}
+                  className="grid grid-cols-1 md:grid-cols-2 gap-3"
+                >
+                  <div>
+                    <label className="block text-xs font-medium text-neutral-700 mb-1">
+                      Current password
+                    </label>
+                    <input
+                      type="password"
+                      required
+                      value={pwCurrent}
+                      onChange={(e) => setPwCurrent(e.target.value)}
+                      autoComplete="current-password"
+                      className="w-full px-3 py-2 text-sm text-neutral-900 bg-white border border-neutral-300 rounded-lg focus:outline-none focus:border-[#1D4ED8]"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-neutral-700 mb-1">
+                      New password
+                    </label>
+                    <input
+                      type="password"
+                      required
+                      minLength={6}
+                      value={pwNext}
+                      onChange={(e) => setPwNext(e.target.value)}
+                      autoComplete="new-password"
+                      className="w-full px-3 py-2 text-sm text-neutral-900 bg-white border border-neutral-300 rounded-lg focus:outline-none focus:border-[#1D4ED8]"
+                    />
+                  </div>
+                  {pwError && (
+                    <p className="md:col-span-2 text-xs text-red-700 bg-red-50 border border-red-200 rounded-lg px-3 py-2">
+                      {pwError}
+                    </p>
+                  )}
+                  {pwNotice && (
+                    <p className="md:col-span-2 text-xs text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-lg px-3 py-2">
+                      {pwNotice}
+                    </p>
+                  )}
+                  <div className="md:col-span-2 flex justify-end">
+                    <button
+                      type="submit"
+                      disabled={pwSaving || !pwCurrent || pwNext.length < 6}
+                      className="px-3.5 py-2 text-xs font-semibold text-white bg-[#1D4ED8] hover:bg-[#1E40AF] disabled:opacity-60 rounded-lg"
+                    >
+                      {pwSaving ? 'Saving...' : 'Change Password'}
+                    </button>
+                  </div>
+                </form>
+              </section>
+
+              {/* Workspace section */}
+              <section className="bg-white border border-neutral-200 rounded-xl p-6 space-y-4">
+                <div>
+                  <h2 className="font-display text-base font-bold text-neutral-900">
+                    Workspace
+                  </h2>
+                  <p className="text-xs text-neutral-500 mt-0.5">
+                    Your role: <span className="font-mono uppercase">{role ?? '—'}</span>
+                    {!canManageWorkspace && ' (read-only)'}
+                  </p>
+                </div>
+                <form
+                  onSubmit={async (e) => {
+                    e.preventDefault();
+                    if (!canManageWorkspace) return;
+                    setWorkspaceRenaming(true);
+                    setWorkspaceRenameError('');
+                    try {
+                      const r = await fetch(wsUrl(`/api/workspaces/${activeWorkspaceId}`), {
+                        method: 'PATCH',
+                        headers: authHeaders,
+                        body: JSON.stringify({ name: workspaceNameEdit }),
+                      });
+                      const data = (await r.json()) as { name?: string; error?: string };
+                      if (!r.ok || !data.name) {
+                        setWorkspaceRenameError(data.error || 'Could not rename.');
+                        return;
+                      }
+                      // Reflect rename in the workspace list and the active name.
+                      const updated = workspaces.map((w) =>
+                        w.id === activeWorkspaceId ? { ...w, name: data.name! } : w
+                      );
+                      onWorkspacesChanged(updated);
+                      setWorkspaceRenameError('');
+                    } catch {
+                      setWorkspaceRenameError('Network error while renaming.');
+                    } finally {
+                      setWorkspaceRenaming(false);
+                    }
+                  }}
+                  className="flex items-end gap-3"
+                >
+                  <div className="flex-1">
+                    <label className="block text-xs font-medium text-neutral-700 mb-1">
+                      Workspace Name
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      minLength={1}
+                      maxLength={80}
+                      value={workspaceNameEdit}
+                      onChange={(e) => setWorkspaceNameEdit(e.target.value)}
+                      disabled={!canManageWorkspace}
+                      className="w-full px-3 py-2 text-sm text-neutral-900 bg-white border border-neutral-300 rounded-lg focus:outline-none focus:border-[#1D4ED8] disabled:bg-neutral-100"
+                    />
+                  </div>
+                  <button
+                    type="submit"
+                    disabled={!canManageWorkspace || workspaceRenaming}
+                    className="px-3.5 py-2 text-xs font-semibold text-white bg-[#1D4ED8] hover:bg-[#1E40AF] disabled:opacity-60 rounded-lg whitespace-nowrap inline-flex items-center gap-1.5"
+                  >
+                    <Pencil className="w-3.5 h-3.5" />
+                    {workspaceRenaming ? 'Saving...' : 'Rename'}
+                  </button>
+                </form>
+                {workspaceRenameError && (
+                  <p className="text-xs text-red-700 bg-red-50 border border-red-200 rounded-lg px-3 py-2">
+                    {workspaceRenameError}
+                  </p>
+                )}
+              </section>
+
+              {/* Danger zone */}
+              <section className="bg-white border border-red-200 rounded-xl p-6 space-y-5">
+                <div>
+                  <h2 className="font-display text-base font-bold text-red-700">
+                    Danger Zone
+                  </h2>
+                  <p className="text-xs text-neutral-600 mt-0.5">
+                    Destructive actions. Type <span className="font-mono">DELETE</span> to confirm.
+                  </p>
+                </div>
+
+                {/* Delete workspace */}
+                <div className="space-y-2 border-t border-neutral-200 pt-4">
+                  <h3 className="text-sm font-semibold text-neutral-900">
+                    Delete this workspace
+                  </h3>
+                  <p className="text-xs text-neutral-600">
+                    Permanently deletes <span className="font-semibold">{activeWorkspace?.name}</span>{' '}
+                    and all its attendees, meetings, Slack channels, and delivery logs.
+                    Only the workspace Owner can do this.
+                  </p>
+                  {isOwner ? (
+                    <form
+                      onSubmit={async (e) => {
+                        e.preventDefault();
+                        setDeleteWorkspaceBusy(true);
+                        setDeleteWorkspaceError('');
+                        try {
+                          const r = await fetch(
+                            wsUrl(`/api/workspaces/${activeWorkspaceId}`),
+                            {
+                              method: 'DELETE',
+                              headers: authHeaders,
+                              body: JSON.stringify({ confirm: deleteWorkspaceConfirm }),
+                            }
+                          );
+                          const data = (await r.json()) as { error?: string };
+                          if (!r.ok) {
+                            setDeleteWorkspaceError(data.error || 'Could not delete.');
+                            return;
+                          }
+                          // Pick the next workspace to activate, or null if none.
+                          const remaining = workspaces.filter(
+                            (w) => w.id !== activeWorkspaceId
+                          );
+                          onWorkspacesChanged(remaining);
+                          if (remaining[0]) {
+                            onActiveWorkspaceChanged(remaining[0].id);
+                          } else {
+                            onActiveWorkspaceChanged('');
+                          }
+                          setDeleteWorkspaceConfirm('');
+                          setActiveTab('builder');
+                        } catch {
+                          setDeleteWorkspaceError('Network error while deleting.');
+                        } finally {
+                          setDeleteWorkspaceBusy(false);
+                        }
+                      }}
+                      className="flex items-center gap-2"
+                    >
+                      <input
+                        type="text"
+                        value={deleteWorkspaceConfirm}
+                        onChange={(e) => setDeleteWorkspaceConfirm(e.target.value)}
+                        placeholder="Type DELETE to confirm"
+                        className="flex-1 px-3 py-2 text-sm text-neutral-900 bg-white border border-neutral-300 rounded-lg focus:outline-none focus:border-red-500"
+                      />
+                      <button
+                        type="submit"
+                        disabled={
+                          deleteWorkspaceBusy || deleteWorkspaceConfirm !== 'DELETE'
+                        }
+                        className="px-3.5 py-2 text-xs font-semibold text-white bg-red-600 hover:bg-red-700 disabled:opacity-60 rounded-lg whitespace-nowrap inline-flex items-center gap-1.5"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        {deleteWorkspaceBusy ? 'Deleting...' : 'Delete Workspace'}
+                      </button>
+                    </form>
+                  ) : (
+                    <p className="text-xs text-neutral-500 italic">
+                      Only the workspace Owner can delete this workspace.
+                    </p>
+                  )}
+                  {deleteWorkspaceError && (
+                    <p className="text-xs text-red-700 bg-red-50 border border-red-200 rounded-lg px-3 py-2">
+                      {deleteWorkspaceError}
+                    </p>
+                  )}
+                </div>
+
+                {/* Delete account */}
+                <div className="space-y-2 border-t border-neutral-200 pt-4">
+                  <h3 className="text-sm font-semibold text-neutral-900">
+                    Delete your account
+                  </h3>
+                  <p className="text-xs text-neutral-600">
+                    Removes your account from Briefline. Workspaces where you are the sole
+                    Owner will be deleted; otherwise you'll simply be removed from them.
+                  </p>
+                  <form
+                    onSubmit={async (e) => {
+                      e.preventDefault();
+                      setDeleteAccountBusy(true);
+                      setDeleteAccountError('');
+                      try {
+                        const r = await fetch('/api/auth/me', {
+                          method: 'DELETE',
+                          headers: authHeaders,
+                          body: JSON.stringify({ confirm: deleteConfirm }),
+                        });
+                        const data = (await r.json()) as { error?: string };
+                        if (!r.ok) {
+                          setDeleteAccountError(data.error || 'Could not delete.');
+                          return;
+                        }
+                        onSignOut();
+                      } catch {
+                        setDeleteAccountError('Network error while deleting account.');
+                      } finally {
+                        setDeleteAccountBusy(false);
+                      }
+                    }}
+                    className="flex items-center gap-2"
+                  >
+                    <input
+                      type="text"
+                      value={deleteConfirm}
+                      onChange={(e) => setDeleteConfirm(e.target.value)}
+                      placeholder="Type DELETE to confirm"
+                      className="flex-1 px-3 py-2 text-sm text-neutral-900 bg-white border border-neutral-300 rounded-lg focus:outline-none focus:border-red-500"
+                    />
+                    <button
+                      type="submit"
+                      disabled={deleteAccountBusy || deleteConfirm !== 'DELETE'}
+                      className="px-3.5 py-2 text-xs font-semibold text-white bg-red-600 hover:bg-red-700 disabled:opacity-60 rounded-lg whitespace-nowrap inline-flex items-center gap-1.5"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      {deleteAccountBusy ? 'Deleting...' : 'Delete Account'}
+                    </button>
+                  </form>
+                  {deleteAccountError && (
+                    <p className="text-xs text-red-700 bg-red-50 border border-red-200 rounded-lg px-3 py-2">
+                      {deleteAccountError}
+                    </p>
+                  )}
+                </div>
               </section>
             </div>
           ) : (

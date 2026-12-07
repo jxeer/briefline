@@ -1,12 +1,23 @@
 export type Priority = 'high' | 'medium' | 'low';
 export type ParserMode = 'ai' | 'rules';
+export type WorkspaceRole = 'owner' | 'admin' | 'member';
 
 export interface User {
   id: string;
   name: string;
   email: string;
+  // Convenience field: name of the user's default (first-joined) workspace.
+  // Phase B introduces a real workspace switcher; this still surfaces the
+  // current active workspace name in the header.
   workspaceName: string;
   createdAt: string;
+}
+
+export interface WorkspaceMembership {
+  id: string;
+  name: string;
+  role: WorkspaceRole;
+  joinedAt: string;
 }
 
 export interface Attendee {
