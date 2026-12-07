@@ -10,7 +10,7 @@ import type { Attendee } from '../server/store.ts';
 const DIRECTORY: Attendee[] = [
   {
     id: 'att_1',
-    userId: 'u',
+    workspaceId: 'w',
     name: 'Maya Lin',
     email: 'maya@example.com',
     slackHandle: '@maya.lin',
@@ -19,7 +19,7 @@ const DIRECTORY: Attendee[] = [
   },
   {
     id: 'att_2',
-    userId: 'u',
+    workspaceId: 'w',
     name: 'David Park',
     email: 'david@example.com',
     slackHandle: '@david.park',

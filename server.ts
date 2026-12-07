@@ -14,10 +14,13 @@ import {
   findUserByEmail,
   findUserById,
   getMeeting,
+  getUserDefaultWorkspaceId,
+  getWorkspaceMembership,
   listAttendees,
   listDeliveryLogs,
   listMeetings,
   listSlackChannels,
+  listWorkspacesForUser,
   removeAttendee,
   removeSlackChannel,
   saveMeeting,
@@ -45,6 +48,7 @@ const PARSE_LIMIT = rateLimit({ windowMs: 60 * 1000, max: 60, label: 'parse' });
 
 interface AuthedRequest extends Request {
   authUser?: StoredUser;
+  workspaceId?: string;
 }
 
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -67,6 +71,52 @@ function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): voi
     return;
   }
   req.authUser = user;
+  next();
+}
+
+// Pull a workspaceId from query (?workspace=), body, or fall back to the
+// user's default workspace. Returns null + sends 403 if the user explicitly
+// requested a workspace they aren't a member of.
+function resolveActiveWorkspace(
+  req: AuthedRequest,
+  res: Response,
+  requestedFromBody?: unknown
+): string | null {
+  if (!req.authUser) return null;
+  const userId = req.authUser.id;
+
+  const requested =
+    (typeof req.query.workspace === 'string' && req.query.workspace) ||
+    (typeof requestedFromBody === 'string' && requestedFromBody) ||
+    '';
+
+  if (requested) {
+    const membership = getWorkspaceMembership(userId, requested);
+    if (!membership) {
+      res.status(403).json({ error: 'You are not a member of that workspace.' });
+      return null;
+    }
+    return requested;
+  }
+
+  const fallback = getUserDefaultWorkspaceId(userId);
+  if (!fallback) {
+    res.status(409).json({ error: 'No workspace available for this account.' });
+    return null;
+  }
+  return fallback;
+}
+
+// Convenience middleware wrapper: calls resolveActiveWorkspace and stashes
+// the result on req.workspaceId for downstream handlers.
+function withWorkspace(req: AuthedRequest, res: Response, next: NextFunction): void {
+  const bodyWorkspace =
+    req.body && typeof req.body === 'object' && 'workspaceId' in req.body
+      ? (req.body as { workspaceId?: unknown }).workspaceId
+      : undefined;
+  const workspaceId = resolveActiveWorkspace(req, res, bodyWorkspace);
+  if (workspaceId === null) return;
+  req.workspaceId = workspaceId;
   next();
 }
 
@@ -148,8 +198,14 @@ async function startServer(): Promise<Express> {
     });
   });
 
+  // Workspace discovery (Phase A): list workspaces the caller belongs to.
+  app.get('/api/workspaces', requireAuth, (req: AuthedRequest, res) => {
+    const workspaces = listWorkspacesForUser(req.authUser!.id);
+    res.json({ workspaces });
+  });
+
   // Authenticated parsing route (supports 'ai' via Gemini or 'rules' deterministic parser)
-  app.post('/api/parse-notes', requireAuth, PARSE_LIMIT, async (req: AuthedRequest, res) => {
+  app.post('/api/parse-notes', requireAuth, withWorkspace, PARSE_LIMIT, async (req: AuthedRequest, res) => {
     const notes = typeof req.body?.notes === 'string' ? req.body.notes.slice(0, 30000) : '';
     const meetingTitle = typeof req.body?.title === 'string' ? req.body.title.slice(0, 140) : '';
     const mode = req.body?.mode === 'rules' ? 'rules' : 'ai';
@@ -159,7 +215,7 @@ async function startServer(): Promise<Express> {
       return;
     }
 
-    const directory = listAttendees(req.authUser!.id);
+    const directory = listAttendees(req.workspaceId!);
 
     if (mode === 'rules') {
       const result = parseNotesRuleBased(notes, directory);
@@ -177,11 +233,11 @@ async function startServer(): Promise<Express> {
   });
 
   // Meetings CRUD
-  app.get('/api/meetings', requireAuth, (req: AuthedRequest, res) => {
-    res.json({ meetings: listMeetings(req.authUser!.id) });
+  app.get('/api/meetings', requireAuth, withWorkspace, (req: AuthedRequest, res) => {
+    res.json({ meetings: listMeetings(req.workspaceId!) });
   });
 
-  app.post('/api/meetings', requireAuth, (req: AuthedRequest, res) => {
+  app.post('/api/meetings', requireAuth, withWorkspace, (req: AuthedRequest, res) => {
     const body = req.body || {};
     const title = typeof body.title === 'string' ? body.title.slice(0, 160) : 'Untitled Meeting';
     const meetingDate =
@@ -207,7 +263,7 @@ async function startServer(): Promise<Express> {
       completed: Boolean(it.completed),
     }));
 
-    const saved = saveMeeting(req.authUser!.id, {
+    const saved = saveMeeting(req.workspaceId!, {
       id: typeof body.id === 'string' ? body.id : undefined,
       title,
       meetingDate,
@@ -220,8 +276,8 @@ async function startServer(): Promise<Express> {
     res.json({ meeting: saved });
   });
 
-  app.delete('/api/meetings/:id', requireAuth, (req: AuthedRequest, res) => {
-    const ok = deleteMeeting(req.authUser!.id, req.params.id);
+  app.delete('/api/meetings/:id', requireAuth, withWorkspace, (req: AuthedRequest, res) => {
+    const ok = deleteMeeting(req.workspaceId!, req.params.id);
     if (!ok) {
       res.status(404).json({ error: 'Meeting not found.' });
       return;
@@ -230,11 +286,11 @@ async function startServer(): Promise<Express> {
   });
 
   // Team directory CRUD
-  app.get('/api/attendees', requireAuth, (req: AuthedRequest, res) => {
-    res.json({ attendees: listAttendees(req.authUser!.id) });
+  app.get('/api/attendees', requireAuth, withWorkspace, (req: AuthedRequest, res) => {
+    res.json({ attendees: listAttendees(req.workspaceId!) });
   });
 
-  app.post('/api/attendees', requireAuth, (req: AuthedRequest, res) => {
+  app.post('/api/attendees', requireAuth, withWorkspace, (req: AuthedRequest, res) => {
     const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
     const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
     const slackHandle =
@@ -250,7 +306,7 @@ async function startServer(): Promise<Express> {
       return;
     }
 
-    const created = addAttendee(req.authUser!.id, {
+    const created = addAttendee(req.workspaceId!, {
       name,
       email,
       slackHandle: slackHandle.startsWith('@') || !slackHandle ? slackHandle : `@${slackHandle}`,
@@ -259,8 +315,8 @@ async function startServer(): Promise<Express> {
     res.status(201).json({ attendee: created });
   });
 
-  app.delete('/api/attendees/:id', requireAuth, (req: AuthedRequest, res) => {
-    const ok = removeAttendee(req.authUser!.id, req.params.id);
+  app.delete('/api/attendees/:id', requireAuth, withWorkspace, (req: AuthedRequest, res) => {
+    const ok = removeAttendee(req.workspaceId!, req.params.id);
     if (!ok) {
       res.status(404).json({ error: 'Attendee not found.' });
       return;
@@ -269,11 +325,11 @@ async function startServer(): Promise<Express> {
   });
 
   // Slack channels CRUD
-  app.get('/api/slack-channels', requireAuth, (req: AuthedRequest, res) => {
-    res.json({ channels: listSlackChannels(req.authUser!.id) });
+  app.get('/api/slack-channels', requireAuth, withWorkspace, (req: AuthedRequest, res) => {
+    res.json({ channels: listSlackChannels(req.workspaceId!) });
   });
 
-  app.post('/api/slack-channels', requireAuth, (req: AuthedRequest, res) => {
+  app.post('/api/slack-channels', requireAuth, withWorkspace, (req: AuthedRequest, res) => {
     const label = typeof req.body?.label === 'string' ? req.body.label.trim() : '';
     const channelName =
       typeof req.body?.channelName === 'string' ? req.body.channelName.trim() : '#general';
@@ -290,7 +346,7 @@ async function startServer(): Promise<Express> {
       return;
     }
 
-    const channel = addSlackChannel(req.authUser!.id, {
+    const channel = addSlackChannel(req.workspaceId!, {
       label,
       channelName: channelName.startsWith('#') ? channelName : `#${channelName}`,
       webhookUrl,
@@ -298,8 +354,8 @@ async function startServer(): Promise<Express> {
     res.status(201).json({ channel });
   });
 
-  app.delete('/api/slack-channels/:id', requireAuth, (req: AuthedRequest, res) => {
-    const ok = removeSlackChannel(req.authUser!.id, req.params.id);
+  app.delete('/api/slack-channels/:id', requireAuth, withWorkspace, (req: AuthedRequest, res) => {
+    const ok = removeSlackChannel(req.workspaceId!, req.params.id);
     if (!ok) {
       res.status(404).json({ error: 'Slack channel not found.' });
       return;
@@ -323,7 +379,7 @@ async function startServer(): Promise<Express> {
   });
 
   // Real Slack Webhook dispatch
-  app.post('/api/deliver/slack', requireAuth, async (req: AuthedRequest, res) => {
+  app.post('/api/deliver/slack', requireAuth, withWorkspace, async (req: AuthedRequest, res) => {
     const body = req.body || {};
     const webhookUrl = typeof body.webhookUrl === 'string' ? body.webhookUrl.trim() : '';
     const channelLabel =
@@ -359,7 +415,7 @@ async function startServer(): Promise<Express> {
       senderName: req.authUser!.name,
     });
 
-    const log = addDeliveryLog(req.authUser!.id, {
+    const log = addDeliveryLog(req.workspaceId!, {
       meetingId,
       meetingTitle,
       channel: 'slack',
@@ -371,9 +427,9 @@ async function startServer(): Promise<Express> {
     });
 
     if (result.ok && meetingId) {
-      const mtg = getMeeting(req.authUser!.id, meetingId);
+      const mtg = getMeeting(req.workspaceId!, meetingId);
       if (mtg) {
-        saveMeeting(req.authUser!.id, { ...mtg, status: 'dispatched' });
+        saveMeeting(req.workspaceId!, { ...mtg, status: 'dispatched' });
       }
     }
 
@@ -386,7 +442,7 @@ async function startServer(): Promise<Express> {
   });
 
   // Email delivery dispatch (SMTP / Resend when configured, or RFC .eml + mailto per attendee)
-  app.post('/api/deliver/email', requireAuth, async (req: AuthedRequest, res) => {
+  app.post('/api/deliver/email', requireAuth, withWorkspace, async (req: AuthedRequest, res) => {
     const body = req.body || {};
     const meetingId = typeof body.meetingId === 'string' ? body.meetingId : '';
     const meetingTitle =
@@ -426,7 +482,7 @@ async function startServer(): Promise<Express> {
       ? 'failed'
       : 'prepared';
 
-    const log = addDeliveryLog(req.authUser!.id, {
+    const log = addDeliveryLog(req.workspaceId!, {
       meetingId,
       meetingTitle,
       channel: 'email',
@@ -443,9 +499,9 @@ async function startServer(): Promise<Express> {
     });
 
     if (aggregateStatus !== 'failed' && meetingId) {
-      const mtg = getMeeting(req.authUser!.id, meetingId);
+      const mtg = getMeeting(req.workspaceId!, meetingId);
       if (mtg) {
-        saveMeeting(req.authUser!.id, { ...mtg, status: 'dispatched' });
+        saveMeeting(req.workspaceId!, { ...mtg, status: 'dispatched' });
       }
     }
 
@@ -457,8 +513,8 @@ async function startServer(): Promise<Express> {
     });
   });
 
-  app.get('/api/delivery-logs', requireAuth, (req: AuthedRequest, res) => {
-    res.json({ logs: listDeliveryLogs(req.authUser!.id) });
+  app.get('/api/delivery-logs', requireAuth, withWorkspace, (req: AuthedRequest, res) => {
+    res.json({ logs: listDeliveryLogs(req.workspaceId!) });
   });
 
   // Serve Vite in dev or built dist/ in production

@@ -23,7 +23,7 @@ The landing page hosts a sandbox parser so visitors can try the extractor withou
 
 - **Server:** Node.js + Express, served via `tsx` in dev or `node server.ts` in production. Vite is mounted as middleware in dev for HMR; production serves the built `dist/`.
 - **Frontend:** React 19 + Vite 8 + Tailwind v4 + lucide-react icons.
-- **Persistence:** file-backed JSON store at `data/briefline-store.json`. Atomic rename on every write.
+- **Persistence:** SQLite database at `data/briefline.sqlite` via `better-sqlite3`. WAL mode + foreign keys enabled. Schema migrations are versioned in `server/db.ts` and run on boot. Multi-tenant (workspaces + members + roles).
 - **AI:** `@google/genai` (Gemini `gemini-2.0-flash`).
 
 ## Prerequisites
@@ -106,7 +106,7 @@ All routes under `/api/` are JSON. Workspace routes require `Authorization: Bear
 3. Run `npm start`. The server listens on `0.0.0.0:PORT` (default `3000`) and serves `dist/` as static assets with SPA fallback to `index.html`.
 4. Behind a reverse proxy, terminate TLS there and forward to port `3000`.
 
-**Single-process caveat.** The JSON store uses atomic rename (`fs.renameSync`) to serialize writes within one process, but is not safe under multi-process or multi-replica deployments. If you need horizontal scale, migrate to SQLite or Postgres — the storage layer is isolated in `server/store.ts` and can be swapped without touching the routes.
+**Single-process caveat.** The SQLite store is safe under multi-process *reads* but writes serialize at the file-system level; for horizontal scale replace `data/briefline.sqlite` with a remote DB — the storage layer is isolated in `server/store.ts` and can be swapped without touching the routes.
 
 ## Project layout
 

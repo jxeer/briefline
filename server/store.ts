@@ -1,6 +1,14 @@
 import crypto from 'node:crypto';
-import fs from 'node:fs';
-import path from 'node:path';
+import { getDb, type Role } from './db.ts';
+
+// Re-export so callers can keep importing from './store.ts'.
+export type { Role };
+
+// ---------------------------------------------------------------------------
+// Types — the public shape of records returned by the store layer.
+// ActionItem + DeliveryLog remain unchanged; the only structural change is
+// that workspace-scoped records carry `workspaceId` instead of `userId`.
+// ---------------------------------------------------------------------------
 
 export type Priority = 'high' | 'medium' | 'low';
 export type ParserMode = 'ai' | 'rules';
@@ -9,7 +17,6 @@ export interface StoredUser {
   id: string;
   name: string;
   email: string;
-  workspaceName: string;
   passwordHash: string;
   createdAt: string;
 }
@@ -18,13 +25,23 @@ export interface PublicUser {
   id: string;
   name: string;
   email: string;
+  // Convenience field: the name of the user's default (first-joined)
+  // workspace. Phase B introduces a real workspace switcher; for now the
+  // frontend renders this directly in the workspace header.
   workspaceName: string;
   createdAt: string;
 }
 
+export interface WorkspaceMembership {
+  id: string;
+  name: string;
+  role: Role;
+  joinedAt: string;
+}
+
 export interface Attendee {
   id: string;
-  userId: string;
+  workspaceId: string;
   name: string;
   email: string;
   slackHandle: string;
@@ -47,7 +64,7 @@ export interface ActionItem {
 
 export interface MeetingFollowUp {
   id: string;
-  userId: string;
+  workspaceId: string;
   title: string;
   meetingDate: string;
   rawNotes: string;
@@ -61,7 +78,7 @@ export interface MeetingFollowUp {
 
 export interface SlackChannel {
   id: string;
-  userId: string;
+  workspaceId: string;
   label: string;
   channelName: string;
   webhookUrl: string;
@@ -70,7 +87,7 @@ export interface SlackChannel {
 
 export interface DeliveryLog {
   id: string;
-  userId: string;
+  workspaceId: string;
   meetingId: string;
   meetingTitle: string;
   channel: 'slack' | 'email';
@@ -82,53 +99,14 @@ export interface DeliveryLog {
   createdAt: string;
 }
 
-interface StoreData {
-  users: StoredUser[];
-  attendees: Attendee[];
-  meetings: MeetingFollowUp[];
-  slackChannels: SlackChannel[];
-  deliveryLogs: DeliveryLog[];
-}
-
-const DATA_DIR = path.resolve(process.cwd(), 'data');
-const STORE_PATH = path.resolve(DATA_DIR, 'briefline-store.json');
+// ---------------------------------------------------------------------------
+// Password hashing + session tokens. Pure functions — no DB access.
+// HMAC secret comes from SESSION_SECRET or a per-process random value so
+// sessions don't survive restarts unless the deployer opts in.
+// ---------------------------------------------------------------------------
 
 const SESSION_SECRET = process.env.SESSION_SECRET?.trim() || crypto.randomBytes(32).toString('hex');
 const SESSION_TTL_MS = 1000 * 60 * 60 * 24 * 7; // 7 days
-
-function loadStore(): StoreData {
-  try {
-    if (fs.existsSync(STORE_PATH)) {
-      const raw = fs.readFileSync(STORE_PATH, 'utf8');
-      const parsed = JSON.parse(raw) as Partial<StoreData>;
-      return {
-        users: Array.isArray(parsed.users) ? parsed.users : [],
-        attendees: Array.isArray(parsed.attendees) ? parsed.attendees : [],
-        meetings: Array.isArray(parsed.meetings) ? parsed.meetings : [],
-        slackChannels: Array.isArray(parsed.slackChannels) ? parsed.slackChannels : [],
-        deliveryLogs: Array.isArray(parsed.deliveryLogs) ? parsed.deliveryLogs : [],
-      };
-    }
-  } catch (err) {
-    console.error('Failed to read store file, starting fresh:', err);
-  }
-  return {
-    users: [],
-    attendees: [],
-    meetings: [],
-    slackChannels: [],
-    deliveryLogs: [],
-  };
-}
-
-const store: StoreData = loadStore();
-
-function persistStore(): void {
-  fs.mkdirSync(DATA_DIR, { recursive: true });
-  const tempPath = `${STORE_PATH}.${crypto.randomUUID()}.tmp`;
-  fs.writeFileSync(tempPath, JSON.stringify(store, null, 2), 'utf8');
-  fs.renameSync(tempPath, STORE_PATH);
-}
 
 export function hashPassword(password: string): string {
   const salt = crypto.randomBytes(16).toString('hex');
@@ -188,24 +166,165 @@ export function verifySessionToken(token: string): string | null {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Row -> domain mappers. Centralized here so SQL stays decoupled from the
+// shapes we expose to the rest of the app.
+// ---------------------------------------------------------------------------
+
+function rowToUser(row: Record<string, unknown>): StoredUser {
+  return {
+    id: row.id as string,
+    name: row.name as string,
+    email: row.email as string,
+    passwordHash: row.password_hash as string,
+    createdAt: row.created_at as string,
+  };
+}
+
+function rowToAttendee(row: Record<string, unknown>): Attendee {
+  return {
+    id: row.id as string,
+    workspaceId: row.workspace_id as string,
+    name: row.name as string,
+    email: row.email as string,
+    slackHandle: row.slack_handle as string,
+    role: row.role as string,
+    createdAt: row.created_at as string,
+  };
+}
+
+function rowToMeeting(row: Record<string, unknown>): MeetingFollowUp {
+  return {
+    id: row.id as string,
+    workspaceId: row.workspace_id as string,
+    title: row.title as string,
+    meetingDate: row.meeting_date as string,
+    rawNotes: row.raw_notes as string,
+    summary: row.summary as string,
+    parserMode: row.parser_mode as ParserMode,
+    status: row.status as 'draft' | 'dispatched',
+    actionItems: JSON.parse((row.action_items_json as string) || '[]') as ActionItem[],
+    createdAt: row.created_at as string,
+    updatedAt: row.updated_at as string,
+  };
+}
+
+function rowToSlackChannel(row: Record<string, unknown>): SlackChannel {
+  return {
+    id: row.id as string,
+    workspaceId: row.workspace_id as string,
+    label: row.label as string,
+    channelName: row.channel_name as string,
+    webhookUrl: row.webhook_url as string,
+    createdAt: row.created_at as string,
+  };
+}
+
+function rowToDeliveryLog(row: Record<string, unknown>): DeliveryLog {
+  return {
+    id: row.id as string,
+    workspaceId: row.workspace_id as string,
+    meetingId: row.meeting_id as string,
+    meetingTitle: row.meeting_title as string,
+    channel: row.channel as 'slack' | 'email',
+    target: row.target as string,
+    recipientCount: row.recipient_count as number,
+    itemCount: row.item_count as number,
+    status: row.status as 'sent' | 'prepared' | 'failed',
+    detail: row.detail as string,
+    createdAt: row.created_at as string,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// User CRUD
+// ---------------------------------------------------------------------------
+
 export function toPublicUser(user: StoredUser): PublicUser {
+  const defaultWorkspace = getDb()
+    .prepare(
+      `SELECT w.name FROM workspaces w
+         JOIN workspace_members m ON m.workspace_id = w.id
+        WHERE m.user_id = ?
+        ORDER BY m.joined_at ASC
+        LIMIT 1`
+    )
+    .get(user.id) as { name: string } | undefined;
   return {
     id: user.id,
     name: user.name,
     email: user.email,
-    workspaceName: user.workspaceName,
+    workspaceName: defaultWorkspace?.name ?? '',
     createdAt: user.createdAt,
   };
 }
 
 export function findUserByEmail(email: string): StoredUser | undefined {
   const normalized = email.trim().toLowerCase();
-  return store.users.find((u) => u.email.toLowerCase() === normalized);
+  const row = getDb()
+    .prepare('SELECT * FROM users WHERE email = ?')
+    .get(normalized) as Record<string, unknown> | undefined;
+  return row ? rowToUser(row) : undefined;
 }
 
 export function findUserById(id: string): StoredUser | undefined {
-  return store.users.find((u) => u.id === id);
+  const row = getDb().prepare('SELECT * FROM users WHERE id = ?').get(id) as
+    | Record<string, unknown>
+    | undefined;
+  return row ? rowToUser(row) : undefined;
 }
+
+// ---------------------------------------------------------------------------
+// Workspace + membership helpers
+// ---------------------------------------------------------------------------
+
+export function listWorkspacesForUser(userId: string): WorkspaceMembership[] {
+  const rows = getDb()
+    .prepare(
+      `SELECT w.id, w.name, m.role, m.joined_at
+         FROM workspaces w
+         JOIN workspace_members m ON m.workspace_id = w.id
+        WHERE m.user_id = ?
+        ORDER BY m.joined_at ASC`
+    )
+    .all(userId) as Array<Record<string, unknown>>;
+  return rows.map((row) => ({
+    id: row.id as string,
+    name: row.name as string,
+    role: row.role as Role,
+    joinedAt: row.joined_at as string,
+  }));
+}
+
+export function getWorkspaceMembership(
+  userId: string,
+  workspaceId: string
+): { role: Role } | undefined {
+  const row = getDb()
+    .prepare(
+      'SELECT role FROM workspace_members WHERE workspace_id = ? AND user_id = ?'
+    )
+    .get(workspaceId, userId) as { role: Role } | undefined;
+  return row ? { role: row.role } : undefined;
+}
+
+export function getUserDefaultWorkspaceId(userId: string): string | undefined {
+  const row = getDb()
+    .prepare(
+      `SELECT workspace_id FROM workspace_members
+        WHERE user_id = ?
+        ORDER BY joined_at ASC
+        LIMIT 1`
+    )
+    .get(userId) as { workspace_id: string } | undefined;
+  return row?.workspace_id;
+}
+
+// ---------------------------------------------------------------------------
+// User signup — atomic transaction that creates the user, their default
+// workspace, the membership row, and seeds the workspace with 3 sample
+// attendees + a demo meeting so the new account is immediately usable.
+// ---------------------------------------------------------------------------
 
 export function createUser(input: {
   name: string;
@@ -213,73 +332,72 @@ export function createUser(input: {
   workspaceName: string;
   password: string;
 }): PublicUser {
+  const db = getDb();
   const now = new Date().toISOString();
-  const user: StoredUser = {
-    id: `usr_${crypto.randomUUID().slice(0, 12)}`,
-    name: input.name.trim(),
-    email: input.email.trim().toLowerCase(),
-    workspaceName: input.workspaceName.trim(),
-    passwordHash: hashPassword(input.password),
-    createdAt: now,
-  };
-  store.users.push(user);
+  const normalizedEmail = input.email.trim().toLowerCase();
+  const userId = `usr_${crypto.randomUUID().slice(0, 12)}`;
+  const workspaceId = `wrk_${crypto.randomUUID().slice(0, 10)}`;
+  const passwordHash = hashPassword(input.password);
+  const userHandle = `@${input.name.toLowerCase().replace(/[^a-z0-9]+/g, '.')}`;
 
-  // Seed initial team contacts & one example follow-up so the new workspace is immediately usable
-  const userHandle = `@${user.name.toLowerCase().replace(/[^a-z0-9]+/g, '.')}`;
-  const seededAttendees: Attendee[] = [
-    {
-      id: `att_${crypto.randomUUID().slice(0, 10)}`,
-      userId: user.id,
-      name: user.name,
-      email: user.email,
-      slackHandle: userHandle,
-      role: 'Workspace Owner',
-      createdAt: now,
-    },
-    {
-      id: `att_${crypto.randomUUID().slice(0, 10)}`,
-      userId: user.id,
-      name: 'Maya Lin',
-      email: 'maya.lin@example.com',
-      slackHandle: '@maya.lin',
-      role: 'Product Lead',
-      createdAt: now,
-    },
-    {
-      id: `att_${crypto.randomUUID().slice(0, 10)}`,
-      userId: user.id,
-      name: 'David Park',
-      email: 'david.park@example.com',
-      slackHandle: '@david.park',
-      role: 'Engineering Manager',
-      createdAt: now,
-    },
-    {
-      id: `att_${crypto.randomUUID().slice(0, 10)}`,
-      userId: user.id,
-      name: 'Elena Rostova',
-      email: 'elena.rostova@example.com',
-      slackHandle: '@elena.r',
-      role: 'Operations Director',
-      createdAt: now,
-    },
-  ];
-  store.attendees.push(...seededAttendees);
+  const insertEverything = db.transaction(() => {
+    db.prepare(
+      `INSERT INTO users (id, email, name, password_hash, created_at)
+       VALUES (?, ?, ?, ?, ?)`
+    ).run(userId, normalizedEmail, input.name.trim(), passwordHash, now);
 
-  const sampleMeeting: MeetingFollowUp = {
-    id: `mtg_${crypto.randomUUID().slice(0, 10)}`,
-    userId: user.id,
-    title: 'Q1 Launch Readiness Sync',
-    meetingDate: now.slice(0, 10),
-    rawNotes:
-      'Attendees: Maya Lin, David Park, Elena Rostova\n\n- [ ] @Maya Lin finalize onboarding copy and pricing tiers by Friday (high priority)\n- [ ] @David Park deploy staging webhook queue and verify retry limits by Dec 12\n- Elena Rostova will send the SOC2 vendor checklist to legal before next Tuesday\n- Decision: Keep self-serve trial at 14 days for initial rollout.',
-    summary:
-      'Aligned on 14-day self-serve trial rollout and assigned launch copy, staging webhook verification, and legal compliance follow-ups.',
-    parserMode: 'rules',
-    status: 'draft',
-    createdAt: now,
-    updatedAt: now,
-    actionItems: [
+    db.prepare(
+      `INSERT INTO workspaces (id, name, created_at) VALUES (?, ?, ?)`
+    ).run(workspaceId, input.workspaceName.trim(), now);
+
+    db.prepare(
+      `INSERT INTO workspace_members (workspace_id, user_id, role, joined_at)
+       VALUES (?, ?, 'owner', ?)`
+    ).run(workspaceId, userId, now);
+
+    // Seed initial team contacts so the workspace is immediately usable.
+    const insertAttendee = db.prepare(
+      `INSERT INTO attendees (id, workspace_id, name, email, slack_handle, role, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`
+    );
+    insertAttendee.run(
+      `att_${crypto.randomUUID().slice(0, 10)}`,
+      workspaceId,
+      input.name.trim(),
+      normalizedEmail,
+      userHandle,
+      'Workspace Owner',
+      now
+    );
+    insertAttendee.run(
+      `att_${crypto.randomUUID().slice(0, 10)}`,
+      workspaceId,
+      'Maya Lin',
+      'maya.lin@example.com',
+      '@maya.lin',
+      'Product Lead',
+      now
+    );
+    insertAttendee.run(
+      `att_${crypto.randomUUID().slice(0, 10)}`,
+      workspaceId,
+      'David Park',
+      'david.park@example.com',
+      '@david.park',
+      'Engineering Manager',
+      now
+    );
+    insertAttendee.run(
+      `att_${crypto.randomUUID().slice(0, 10)}`,
+      workspaceId,
+      'Elena Rostova',
+      'elena.rostova@example.com',
+      '@elena.r',
+      'Operations Director',
+      now
+    );
+
+    const seedItems: ActionItem[] = [
       {
         id: `act_${crypto.randomUUID().slice(0, 8)}`,
         task: 'Finalize onboarding copy and pricing tiers',
@@ -310,152 +428,267 @@ export function createUser(input: {
         assigneeName: 'Elena Rostova',
         assigneeEmail: 'elena.rostova@example.com',
         slackHandle: '@elena.r',
-        dueDate: 'Next Tuesday',
+        dueDate: 'next Tuesday',
         priority: 'medium',
         context: 'Compliance sign-off',
         selected: true,
         completed: false,
       },
-    ],
-  };
-  store.meetings.push(sampleMeeting);
+    ];
+    db.prepare(
+      `INSERT INTO meetings
+        (id, workspace_id, title, meeting_date, raw_notes, summary, parser_mode, status, action_items_json, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, 'rules', 'draft', ?, ?, ?)`
+    ).run(
+      `mtg_${crypto.randomUUID().slice(0, 10)}`,
+      workspaceId,
+      'Q1 Launch Readiness Sync',
+      now.slice(0, 10),
+      `Attendees: Maya Lin, David Park, Elena Rostova\n\n- [ ] @Maya Lin finalize onboarding copy and pricing tiers by Friday (high priority)\n- [ ] @David Park deploy staging webhook queue and verify retry limits by Dec 12\n- Elena Rostova will send the SOC2 vendor checklist to legal before next Tuesday\n- Decision: Keep self-serve trial at 14 days for initial rollout.`,
+      'Aligned on 14-day self-serve trial rollout and assigned launch copy, staging webhook verification, and legal compliance follow-ups.',
+      JSON.stringify(seedItems),
+      now,
+      now
+    );
+  });
 
-  persistStore();
-  return toPublicUser(user);
+  insertEverything();
+
+  const created = findUserById(userId);
+  if (!created) throw new Error('User creation did not persist');
+  return toPublicUser(created);
 }
 
-export function listAttendees(userId: string): Attendee[] {
-  return store.attendees.filter((a) => a.userId === userId);
+// ---------------------------------------------------------------------------
+// Workspace-scoped CRUD — all scoped by workspaceId, not userId.
+// ---------------------------------------------------------------------------
+
+export function listAttendees(workspaceId: string): Attendee[] {
+  const rows = getDb()
+    .prepare(
+      'SELECT * FROM attendees WHERE workspace_id = ? ORDER BY created_at DESC'
+    )
+    .all(workspaceId) as Array<Record<string, unknown>>;
+  return rows.map(rowToAttendee);
 }
 
 export function addAttendee(
-  userId: string,
+  workspaceId: string,
   input: { name: string; email: string; slackHandle: string; role: string }
 ): Attendee {
-  const attendee: Attendee = {
-    id: `att_${crypto.randomUUID().slice(0, 10)}`,
-    userId,
+  const id = `att_${crypto.randomUUID().slice(0, 10)}`;
+  const now = new Date().toISOString();
+  getDb()
+    .prepare(
+      `INSERT INTO attendees (id, workspace_id, name, email, slack_handle, role, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`
+    )
+    .run(
+      id,
+      workspaceId,
+      input.name.trim(),
+      input.email.trim().toLowerCase(),
+      input.slackHandle.trim(),
+      input.role.trim() || 'Team Member',
+      now
+    );
+  return {
+    id,
+    workspaceId,
     name: input.name.trim(),
     email: input.email.trim().toLowerCase(),
     slackHandle: input.slackHandle.trim(),
     role: input.role.trim() || 'Team Member',
-    createdAt: new Date().toISOString(),
+    createdAt: now,
   };
-  store.attendees.unshift(attendee);
-  persistStore();
-  return attendee;
 }
 
-export function removeAttendee(userId: string, attendeeId: string): boolean {
-  const idx = store.attendees.findIndex((a) => a.id === attendeeId && a.userId === userId);
-  if (idx === -1) return false;
-  store.attendees.splice(idx, 1);
-  persistStore();
-  return true;
+export function removeAttendee(workspaceId: string, attendeeId: string): boolean {
+  const info = getDb()
+    .prepare('DELETE FROM attendees WHERE id = ? AND workspace_id = ?')
+    .run(attendeeId, workspaceId);
+  return info.changes > 0;
 }
 
-export function listMeetings(userId: string): MeetingFollowUp[] {
-  return store.meetings
-    .filter((m) => m.userId === userId)
-    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+export function listMeetings(workspaceId: string): MeetingFollowUp[] {
+  const rows = getDb()
+    .prepare(
+      'SELECT * FROM meetings WHERE workspace_id = ? ORDER BY updated_at DESC'
+    )
+    .all(workspaceId) as Array<Record<string, unknown>>;
+  return rows.map(rowToMeeting);
 }
 
-export function getMeeting(userId: string, meetingId: string): MeetingFollowUp | undefined {
-  return store.meetings.find((m) => m.id === meetingId && m.userId === userId);
+export function getMeeting(
+  workspaceId: string,
+  meetingId: string
+): MeetingFollowUp | undefined {
+  const row = getDb()
+    .prepare('SELECT * FROM meetings WHERE id = ? AND workspace_id = ?')
+    .get(meetingId, workspaceId) as Record<string, unknown> | undefined;
+  return row ? rowToMeeting(row) : undefined;
 }
 
 export function saveMeeting(
-  userId: string,
-  input: Omit<MeetingFollowUp, 'id' | 'userId' | 'createdAt' | 'updatedAt'> & { id?: string }
+  workspaceId: string,
+  input: Omit<MeetingFollowUp, 'id' | 'workspaceId' | 'createdAt' | 'updatedAt'> & {
+    id?: string;
+  }
 ): MeetingFollowUp {
+  const db = getDb();
   const now = new Date().toISOString();
+  const actionItemsJson = JSON.stringify(input.actionItems ?? []);
+
   if (input.id) {
-    const existing = store.meetings.find((m) => m.id === input.id && m.userId === userId);
-    if (existing) {
-      existing.title = input.title.trim() || 'Untitled Meeting';
-      existing.meetingDate = input.meetingDate;
-      existing.rawNotes = input.rawNotes;
-      existing.summary = input.summary;
-      existing.parserMode = input.parserMode;
-      existing.actionItems = input.actionItems;
-      existing.status = input.status;
-      existing.updatedAt = now;
-      persistStore();
-      return existing;
+    const info = db
+      .prepare(
+        `UPDATE meetings
+            SET title = ?, meeting_date = ?, raw_notes = ?, summary = ?,
+                parser_mode = ?, action_items_json = ?, status = ?, updated_at = ?
+          WHERE id = ? AND workspace_id = ?`
+      )
+      .run(
+        (input.title || 'Untitled Meeting').trim(),
+        input.meetingDate,
+        input.rawNotes,
+        input.summary,
+        input.parserMode,
+        actionItemsJson,
+        input.status,
+        now,
+        input.id,
+        workspaceId
+      );
+    if (info.changes > 0) {
+      const updated = getMeeting(workspaceId, input.id);
+      if (updated) return updated;
     }
   }
-  const created: MeetingFollowUp = {
-    id: `mtg_${crypto.randomUUID().slice(0, 10)}`,
-    userId,
-    title: input.title.trim() || 'Untitled Meeting',
-    meetingDate: input.meetingDate || now.slice(0, 10),
-    rawNotes: input.rawNotes,
-    summary: input.summary,
-    parserMode: input.parserMode,
-    actionItems: input.actionItems,
-    status: input.status || 'draft',
-    createdAt: now,
-    updatedAt: now,
-  };
-  store.meetings.unshift(created);
-  persistStore();
+
+  const id = `mtg_${crypto.randomUUID().slice(0, 10)}`;
+  db.prepare(
+    `INSERT INTO meetings
+      (id, workspace_id, title, meeting_date, raw_notes, summary, parser_mode, status, action_items_json, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(
+    id,
+    workspaceId,
+    (input.title || 'Untitled Meeting').trim(),
+    input.meetingDate || now.slice(0, 10),
+    input.rawNotes,
+    input.summary,
+    input.parserMode,
+    input.status || 'draft',
+    actionItemsJson,
+    now,
+    now
+  );
+
+  const created = getMeeting(workspaceId, id);
+  if (!created) throw new Error('Meeting creation did not persist');
   return created;
 }
 
-export function deleteMeeting(userId: string, meetingId: string): boolean {
-  const idx = store.meetings.findIndex((m) => m.id === meetingId && m.userId === userId);
-  if (idx === -1) return false;
-  store.meetings.splice(idx, 1);
-  persistStore();
-  return true;
+export function deleteMeeting(workspaceId: string, meetingId: string): boolean {
+  const info = getDb()
+    .prepare('DELETE FROM meetings WHERE id = ? AND workspace_id = ?')
+    .run(meetingId, workspaceId);
+  return info.changes > 0;
 }
 
-export function listSlackChannels(userId: string): SlackChannel[] {
-  return store.slackChannels.filter((c) => c.userId === userId);
+export function listSlackChannels(workspaceId: string): SlackChannel[] {
+  const rows = getDb()
+    .prepare(
+      'SELECT * FROM slack_channels WHERE workspace_id = ? ORDER BY created_at DESC'
+    )
+    .all(workspaceId) as Array<Record<string, unknown>>;
+  return rows.map(rowToSlackChannel);
 }
 
 export function addSlackChannel(
-  userId: string,
+  workspaceId: string,
   input: { label: string; channelName: string; webhookUrl: string }
 ): SlackChannel {
-  const channel: SlackChannel = {
-    id: `slk_${crypto.randomUUID().slice(0, 10)}`,
-    userId,
+  const id = `slk_${crypto.randomUUID().slice(0, 10)}`;
+  const now = new Date().toISOString();
+  getDb()
+    .prepare(
+      `INSERT INTO slack_channels (id, workspace_id, label, channel_name, webhook_url, created_at)
+       VALUES (?, ?, ?, ?, ?, ?)`
+    )
+    .run(
+      id,
+      workspaceId,
+      input.label.trim(),
+      input.channelName.trim(),
+      input.webhookUrl.trim(),
+      now
+    );
+  return {
+    id,
+    workspaceId,
     label: input.label.trim(),
     channelName: input.channelName.trim(),
     webhookUrl: input.webhookUrl.trim(),
-    createdAt: new Date().toISOString(),
+    createdAt: now,
   };
-  store.slackChannels.unshift(channel);
-  persistStore();
-  return channel;
 }
 
-export function removeSlackChannel(userId: string, channelId: string): boolean {
-  const idx = store.slackChannels.findIndex((c) => c.id === channelId && c.userId === userId);
-  if (idx === -1) return false;
-  store.slackChannels.splice(idx, 1);
-  persistStore();
-  return true;
+export function removeSlackChannel(
+  workspaceId: string,
+  channelId: string
+): boolean {
+  const info = getDb()
+    .prepare('DELETE FROM slack_channels WHERE id = ? AND workspace_id = ?')
+    .run(channelId, workspaceId);
+  return info.changes > 0;
 }
 
-export function listDeliveryLogs(userId: string): DeliveryLog[] {
-  return store.deliveryLogs
-    .filter((l) => l.userId === userId)
-    .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+export function listDeliveryLogs(workspaceId: string): DeliveryLog[] {
+  const rows = getDb()
+    .prepare(
+      'SELECT * FROM delivery_logs WHERE workspace_id = ? ORDER BY created_at DESC'
+    )
+    .all(workspaceId) as Array<Record<string, unknown>>;
+  return rows.map(rowToDeliveryLog);
 }
 
 export function addDeliveryLog(
-  userId: string,
-  input: Omit<DeliveryLog, 'id' | 'userId' | 'createdAt'>
+  workspaceId: string,
+  input: Omit<DeliveryLog, 'id' | 'workspaceId' | 'createdAt'>
 ): DeliveryLog {
-  const log: DeliveryLog = {
-    id: `dlv_${crypto.randomUUID().slice(0, 10)}`,
-    userId,
-    ...input,
-    createdAt: new Date().toISOString(),
+  const id = `dlv_${crypto.randomUUID().slice(0, 10)}`;
+  const now = new Date().toISOString();
+  getDb()
+    .prepare(
+      `INSERT INTO delivery_logs
+        (id, workspace_id, meeting_id, meeting_title, channel, target, recipient_count, item_count, status, detail, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    )
+    .run(
+      id,
+      workspaceId,
+      input.meetingId,
+      input.meetingTitle,
+      input.channel,
+      input.target,
+      input.recipientCount,
+      input.itemCount,
+      input.status,
+      input.detail,
+      now
+    );
+  return {
+    id,
+    workspaceId,
+    meetingId: input.meetingId,
+    meetingTitle: input.meetingTitle,
+    channel: input.channel,
+    target: input.target,
+    recipientCount: input.recipientCount,
+    itemCount: input.itemCount,
+    status: input.status,
+    detail: input.detail,
+    createdAt: now,
   };
-  store.deliveryLogs.unshift(log);
-  persistStore();
-  return log;
 }

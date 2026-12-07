@@ -4,11 +4,14 @@ import type { AddressInfo } from 'node:net';
 import type { Server } from 'node:http';
 import { createApp } from '../server.ts';
 import { __resetRateLimiterForTesting } from '../server/ratelimit.ts';
+import { closeDb, openDatabase, setDatabase } from '../server/db.ts';
 
 // ---------------------------------------------------------------------------
 // Test harness: build the real Express app, bind to an ephemeral port, and
 // expose a `baseUrl` for the rest of the suite. Tests reset the rate limiter
-// between cases so signup/login limits don't bleed across users.
+// between cases so signup/login limits don't bleed across users. The DB is
+// an in-memory SQLite so the on-disk data/briefline.sqlite is never touched
+// by tests.
 // ---------------------------------------------------------------------------
 
 let baseUrl = '';
@@ -18,18 +21,22 @@ test.before(async () => {
   // Ensure production mode so the catch-all route doesn't try to mount the
   // Vite dev middleware during tests; we only care about /api/* endpoints.
   process.env.NODE_ENV = 'production';
+  // Install an in-memory DB before any store function is called so the
+  // singleton is in-memory for the entire suite.
+  setDatabase(openDatabase(':memory:'));
   __resetRateLimiterForTesting();
   const app = await createApp();
   await new Promise<void>((resolve) => {
     server = app.listen(0, '127.0.0.1', () => resolve());
   });
-  const addr = server.address() as AddressInfo;
+  const addr = server!.address() as AddressInfo;
   baseUrl = `http://127.0.0.1:${addr.port}`;
 });
 
 test.after(() => {
   server?.close();
   server = null;
+  closeDb();
 });
 
 test.beforeEach(() => {
