@@ -1,0 +1,12 @@
+node_modules
+dist
+data
+.git
+.github
+.env
+.env.local
+*.log
+.DS_Store
+coverage
+tests
+server.js

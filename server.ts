@@ -18,6 +18,7 @@ import {
   deleteMeeting,
   deleteOwnAccount,
   deleteWorkspace,
+  findOrCreateOAuthUser,
   findUserByEmail,
   findUserById,
   getInvitePreview,
@@ -62,6 +63,14 @@ import {
   validateSlackWebhookUrl,
 } from './server/delivery.ts';
 import { rateLimit } from './server/ratelimit.ts';
+import {
+  buildGoogleAuthUrl,
+  consumeOAuthState,
+  createOAuthState,
+  exchangeGoogleCode,
+  getGoogleOAuthConfig,
+  isGoogleOAuthEnabled,
+} from './server/oauth.ts';
 
 // Per-IP rate-limit budgets. Tight on auth to deter credential stuffing and
 // account-enumeration; generous on parse so a heavy meeting flow stays smooth.
@@ -186,6 +195,26 @@ function withWorkspace(req: AuthedRequest, res: Response, next: NextFunction): v
   next();
 }
 
+// Scope enforcement for API-token auth. Session tokens (no req.apiToken)
+// bypass this check; for them, role-based membership is the only
+// authorization layer.
+function requireScope(...required: ApiTokenScope[]) {
+  return (req: AuthedRequest, res: Response, next: NextFunction): void => {
+    if (!req.apiToken) {
+      next();
+      return;
+    }
+    const missing = required.filter((s) => !req.apiToken!.scopes.includes(s));
+    if (missing.length > 0) {
+      res.status(403).json({
+        error: `API token is missing required scope(s): ${missing.join(', ')}.`,
+      });
+      return;
+    }
+    next();
+  };
+}
+
 async function startServer(): Promise<Express> {
   const app = express();
   app.use(express.json({ limit: '1mb' }));
@@ -193,6 +222,11 @@ async function startServer(): Promise<Express> {
   // Public health check
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true, emailConfig: isServerEmailConfigured() });
+  });
+
+  // Tells the frontend which third-party sign-in providers are configured.
+  app.get('/api/auth/oauth/providers', (_req, res) => {
+    res.json({ google: isGoogleOAuthEnabled() });
   });
 
   // Public landing-page interactive sandbox parser (rule-based only, no auth needed)
@@ -399,6 +433,64 @@ async function startServer(): Promise<Express> {
     res.json(result);
   });
 
+  // F.6 — Google OAuth start: redirect the browser to Google's consent
+  // screen with a one-shot state token. The callback validates the state.
+  app.get('/api/auth/oauth/google/start', (_req, res) => {
+    const cfg = getGoogleOAuthConfig();
+    if (!cfg) {
+      res.status(503).json({ error: 'Google OAuth is not configured on this server.' });
+      return;
+    }
+    const state = createOAuthState();
+    res.redirect(buildGoogleAuthUrl(cfg, state));
+  });
+
+  // F.6 — Google OAuth callback: exchange the auth code for tokens,
+  // fetch the user's profile, find or create the matching account, then
+  // redirect to the frontend with the new session token in the URL.
+  app.get('/api/auth/oauth/google/callback', async (req, res) => {
+    const cfg = getGoogleOAuthConfig();
+    if (!cfg) {
+      res.status(503).send('Google OAuth is not configured.');
+      return;
+    }
+    const code = typeof req.query.code === 'string' ? req.query.code : '';
+    const state = typeof req.query.state === 'string' ? req.query.state : '';
+    const errorParam = typeof req.query.error === 'string' ? req.query.error : '';
+    // Any failure path redirects to the frontend with an oauth_error so
+    // the UI can show a friendly banner instead of a raw error page.
+    if (errorParam) {
+      res.redirect(`/?oauth_error=${encodeURIComponent(errorParam)}`);
+      return;
+    }
+    if (!code || !state || !consumeOAuthState(state)) {
+      res.redirect(`/?oauth_error=${encodeURIComponent('invalid_state')}`);
+      return;
+    }
+    try {
+      const profile = await exchangeGoogleCode(code, cfg);
+      if (!profile.emailVerified) {
+        res.redirect(`/?oauth_error=${encodeURIComponent('email_not_verified')}`);
+        return;
+      }
+      const existing = findUserByEmail(profile.email);
+      const isNew = !existing;
+      const user = existing ?? findOrCreateOAuthUser(profile.email, profile.name);
+      const token = createSessionToken(user.id);
+      recordAudit({
+        workspaceId: getUserDefaultWorkspaceId(user.id),
+        actorUserId: user.id,
+        action: isNew ? 'user.oauth_signup' : 'user.oauth_login',
+        detail: { provider: 'google' },
+      });
+      // The frontend reads ?oauth_token= on mount and stores the session.
+      res.redirect(`/?oauth_token=${encodeURIComponent(token)}`);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'OAuth exchange failed.';
+      res.redirect(`/?oauth_error=${encodeURIComponent(message)}`);
+    }
+  });
+
   // Workspace discovery (Phase A): list workspaces the caller belongs to.
   app.get('/api/workspaces', requireAuth, (req: AuthedRequest, res) => {
     const workspaces = listWorkspacesForUser(req.authUser!.id);
@@ -476,7 +568,7 @@ async function startServer(): Promise<Express> {
   });
 
   // C.1 — list members of a workspace (any active member can read).
-  app.get('/api/workspaces/:id/members', requireAuth, (req: AuthedRequest, res) => {
+  app.get('/api/workspaces/:id/members', requireAuth, requireScope('read'), (req: AuthedRequest, res) => {
     const result = listMembers(req.params.id, req.authUser!.id);
     if ('error' in result) {
       res.status(404).json({ error: result.error });
@@ -486,7 +578,7 @@ async function startServer(): Promise<Express> {
   });
 
   // C.2 — generate an invite token (Owner/Admin only).
-  app.post('/api/workspaces/:id/invites', requireAuth, (req: AuthedRequest, res) => {
+  app.post('/api/workspaces/:id/invites', requireAuth, requireScope('write'), (req: AuthedRequest, res) => {
     const body = req.body || {};
     const requestedRole =
       body.role === 'admin' || body.role === 'member' ? body.role : 'member';
@@ -511,6 +603,7 @@ async function startServer(): Promise<Express> {
   app.patch(
     '/api/workspaces/:id/members/:userId',
     requireAuth,
+    requireScope('write'),
     (req: AuthedRequest, res) => {
       const newRole = req.body?.role as Role | undefined;
       if (!newRole || (newRole !== 'owner' && newRole !== 'admin' && newRole !== 'member')) {
@@ -543,6 +636,7 @@ async function startServer(): Promise<Express> {
   app.delete(
     '/api/workspaces/:id/members/:userId',
     requireAuth,
+    requireScope('write'),
     (req: AuthedRequest, res) => {
       const result = removeMember(
         req.params.id,
@@ -593,7 +687,7 @@ async function startServer(): Promise<Express> {
   });
 
   // D.4 — list audit log events for a workspace (Owner/Admin only).
-  app.get('/api/workspaces/:id/audit-log', requireAuth, (req: AuthedRequest, res) => {
+  app.get('/api/workspaces/:id/audit-log', requireAuth, requireScope('read'), (req: AuthedRequest, res) => {
     const limit = Number(req.query.limit ?? 50);
     const offset = Number(req.query.offset ?? 0);
     const result = listAuditLog(req.params.id, req.authUser!.id, { limit, offset });
@@ -607,7 +701,7 @@ async function startServer(): Promise<Express> {
 
   // D.5 — create an API token (Owner/Admin). Returns the plaintext token
   // ONCE; only its HMAC is persisted.
-  app.post('/api/workspaces/:id/api-tokens', requireAuth, (req: AuthedRequest, res) => {
+  app.post('/api/workspaces/:id/api-tokens', requireAuth, requireScope('write'), (req: AuthedRequest, res) => {
     const body = req.body || {};
     const label = typeof body.label === 'string' ? body.label : '';
     const scopes = Array.isArray(body.scopes)
@@ -640,7 +734,7 @@ async function startServer(): Promise<Express> {
   });
 
   // D.6 — list API tokens (no plaintext shown).
-  app.get('/api/workspaces/:id/api-tokens', requireAuth, (req: AuthedRequest, res) => {
+  app.get('/api/workspaces/:id/api-tokens', requireAuth, requireScope('read'), (req: AuthedRequest, res) => {
     const result = listApiTokens(req.params.id, req.authUser!.id);
     if ('error' in result) {
       const status = result.error === 'Workspace not found.' ? 404 : 403;
@@ -654,6 +748,7 @@ async function startServer(): Promise<Express> {
   app.delete(
     '/api/workspaces/:id/api-tokens/:tokenId',
     requireAuth,
+    requireScope('write'),
     (req: AuthedRequest, res) => {
       const result = revokeApiToken(req.params.id, req.params.tokenId, req.authUser!.id);
       if (!result.ok) {
@@ -675,7 +770,7 @@ async function startServer(): Promise<Express> {
   );
 
   // Authenticated parsing route (supports 'ai' via Gemini or 'rules' deterministic parser)
-  app.post('/api/parse-notes', requireAuth, withWorkspace, PARSE_LIMIT, async (req: AuthedRequest, res) => {
+  app.post('/api/parse-notes', requireAuth, withWorkspace, PARSE_LIMIT, requireScope('write'), async (req: AuthedRequest, res) => {
     const notes = typeof req.body?.notes === 'string' ? req.body.notes.slice(0, 30000) : '';
     const meetingTitle = typeof req.body?.title === 'string' ? req.body.title.slice(0, 140) : '';
     const mode = req.body?.mode === 'rules' ? 'rules' : 'ai';
@@ -703,11 +798,11 @@ async function startServer(): Promise<Express> {
   });
 
   // Meetings CRUD
-  app.get('/api/meetings', requireAuth, withWorkspace, (req: AuthedRequest, res) => {
+  app.get('/api/meetings', requireAuth, withWorkspace, requireScope('read'), (req: AuthedRequest, res) => {
     res.json({ meetings: listMeetings(req.workspaceId!) });
   });
 
-  app.post('/api/meetings', requireAuth, withWorkspace, (req: AuthedRequest, res) => {
+  app.post('/api/meetings', requireAuth, withWorkspace, requireScope('write'), (req: AuthedRequest, res) => {
     const body = req.body || {};
     const title = typeof body.title === 'string' ? body.title.slice(0, 160) : 'Untitled Meeting';
     const meetingDate =
@@ -746,7 +841,7 @@ async function startServer(): Promise<Express> {
     res.json({ meeting: saved });
   });
 
-  app.delete('/api/meetings/:id', requireAuth, withWorkspace, (req: AuthedRequest, res) => {
+  app.delete('/api/meetings/:id', requireAuth, withWorkspace, requireScope('write'), (req: AuthedRequest, res) => {
     const ok = deleteMeeting(req.workspaceId!, req.params.id);
     if (!ok) {
       res.status(404).json({ error: 'Meeting not found.' });
@@ -756,11 +851,11 @@ async function startServer(): Promise<Express> {
   });
 
   // Team directory CRUD
-  app.get('/api/attendees', requireAuth, withWorkspace, (req: AuthedRequest, res) => {
+  app.get('/api/attendees', requireAuth, withWorkspace, requireScope('read'), (req: AuthedRequest, res) => {
     res.json({ attendees: listAttendees(req.workspaceId!) });
   });
 
-  app.post('/api/attendees', requireAuth, withWorkspace, (req: AuthedRequest, res) => {
+  app.post('/api/attendees', requireAuth, withWorkspace, requireScope('write'), (req: AuthedRequest, res) => {
     const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
     const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
     const slackHandle =
@@ -785,7 +880,7 @@ async function startServer(): Promise<Express> {
     res.status(201).json({ attendee: created });
   });
 
-  app.delete('/api/attendees/:id', requireAuth, withWorkspace, (req: AuthedRequest, res) => {
+  app.delete('/api/attendees/:id', requireAuth, withWorkspace, requireScope('write'), (req: AuthedRequest, res) => {
     const ok = removeAttendee(req.workspaceId!, req.params.id);
     if (!ok) {
       res.status(404).json({ error: 'Attendee not found.' });
@@ -795,11 +890,11 @@ async function startServer(): Promise<Express> {
   });
 
   // Slack channels CRUD
-  app.get('/api/slack-channels', requireAuth, withWorkspace, (req: AuthedRequest, res) => {
+  app.get('/api/slack-channels', requireAuth, withWorkspace, requireScope('read'), (req: AuthedRequest, res) => {
     res.json({ channels: listSlackChannels(req.workspaceId!) });
   });
 
-  app.post('/api/slack-channels', requireAuth, withWorkspace, (req: AuthedRequest, res) => {
+  app.post('/api/slack-channels', requireAuth, withWorkspace, requireScope('write'), (req: AuthedRequest, res) => {
     const label = typeof req.body?.label === 'string' ? req.body.label.trim() : '';
     const channelName =
       typeof req.body?.channelName === 'string' ? req.body.channelName.trim() : '#general';
@@ -824,7 +919,7 @@ async function startServer(): Promise<Express> {
     res.status(201).json({ channel });
   });
 
-  app.delete('/api/slack-channels/:id', requireAuth, withWorkspace, (req: AuthedRequest, res) => {
+  app.delete('/api/slack-channels/:id', requireAuth, withWorkspace, requireScope('write'), (req: AuthedRequest, res) => {
     const ok = removeSlackChannel(req.workspaceId!, req.params.id);
     if (!ok) {
       res.status(404).json({ error: 'Slack channel not found.' });
@@ -834,7 +929,7 @@ async function startServer(): Promise<Express> {
   });
 
   // Slack Block Kit preview
-  app.post('/api/deliver/slack-preview', requireAuth, (req: AuthedRequest, res) => {
+  app.post('/api/deliver/slack-preview', requireAuth, requireScope('dispatch'), (req: AuthedRequest, res) => {
     const body = req.body || {};
     const items = Array.isArray(body.items) ? (body.items as ActionItem[]) : [];
     const payload = buildSlackBlocks({
@@ -849,7 +944,7 @@ async function startServer(): Promise<Express> {
   });
 
   // Real Slack Webhook dispatch
-  app.post('/api/deliver/slack', requireAuth, withWorkspace, async (req: AuthedRequest, res) => {
+  app.post('/api/deliver/slack', requireAuth, withWorkspace, requireScope('write', 'dispatch'), async (req: AuthedRequest, res) => {
     const body = req.body || {};
     const webhookUrl = typeof body.webhookUrl === 'string' ? body.webhookUrl.trim() : '';
     const channelLabel =
@@ -912,7 +1007,7 @@ async function startServer(): Promise<Express> {
   });
 
   // Email delivery dispatch (SMTP / Resend when configured, or RFC .eml + mailto per attendee)
-  app.post('/api/deliver/email', requireAuth, withWorkspace, async (req: AuthedRequest, res) => {
+  app.post('/api/deliver/email', requireAuth, withWorkspace, requireScope('write', 'dispatch'), async (req: AuthedRequest, res) => {
     const body = req.body || {};
     const meetingId = typeof body.meetingId === 'string' ? body.meetingId : '';
     const meetingTitle =
@@ -983,7 +1078,7 @@ async function startServer(): Promise<Express> {
     });
   });
 
-  app.get('/api/delivery-logs', requireAuth, withWorkspace, (req: AuthedRequest, res) => {
+  app.get('/api/delivery-logs', requireAuth, withWorkspace, requireScope('read'), (req: AuthedRequest, res) => {
     res.json({ logs: listDeliveryLogs(req.workspaceId!) });
   });
 

@@ -1,0 +1,48 @@
+# Fly.io launch configuration for Briefline.
+# Run `fly launch --copy-config --no-deploy` to initialize the app, then
+# `fly secrets set SESSION_SECRET=...` before deploying. SQLite data lives
+# on a persistent volume mounted at /app/data.
+
+app = "briefline"
+primary_region = "iad"
+kill_signal = "SIGINT"
+kill_timeout = "5s"
+
+[build]
+  dockerfile = "Dockerfile"
+
+[env]
+  PORT = "3000"
+  NODE_ENV = "production"
+
+# Persistent volume for /app/data (SQLite DB + uploaded avatars). Created
+# automatically by `fly volumes create briefline_data --size 1`.
+[mounts]
+  source = "briefline_data"
+  destination = "/app/data"
+
+[[services]]
+  protocol = "tcp"
+  internal_port = 3000
+  processes = ["app"]
+
+  [[services.ports]]
+    port = 80
+    handlers = ["http"]
+    force_https = true
+
+  [[services.ports]]
+    port = 443
+    handlers = ["tls", "http"]
+
+  [services.concurrency]
+    type = "connections"
+    hard_limit = 250
+    soft_limit = 200
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "512mb"
+
+[deploy]
+  release_command = "node -e \"console.log('release ok')\""

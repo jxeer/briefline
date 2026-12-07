@@ -15,6 +15,45 @@ function readInviteTokenFromUrl(): string | null {
   return match ? match[1] : null;
 }
 
+// OAuth callback: Google redirects back to `/?oauth_token=...` after the
+// consent screen. We resolve the token via /api/auth/me, store it as a
+// session, and strip the param from the URL.
+async function consumeOAuthCallback(
+  onUser: (user: User, token: string) => void,
+  onError: (msg: string) => void
+): Promise<void> {
+  const params = new URLSearchParams(window.location.search);
+  const token = params.get('oauth_token');
+  const error = params.get('oauth_error');
+  if (error) {
+    onError(error);
+    window.history.replaceState(null, '', '/');
+    return;
+  }
+  if (!token) return;
+  try {
+    const res = await fetch('/api/auth/me', {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (!res.ok) {
+      onError('OAuth session could not be verified.');
+      window.history.replaceState(null, '', '/');
+      return;
+    }
+    const data = (await res.json()) as { user?: User };
+    if (!data.user) {
+      onError('OAuth response was incomplete.');
+      window.history.replaceState(null, '', '/');
+      return;
+    }
+    onUser(data.user, token);
+    window.history.replaceState(null, '', '/');
+  } catch {
+    onError('Network error while verifying OAuth session.');
+    window.history.replaceState(null, '', '/');
+  }
+}
+
 // Persisted session shape: { user, token, activeWorkspaceId }. We keep all
 // three so the workspace can rehydrate immediately on mount while
 // /api/auth/me re-validates the token and /api/workspaces refreshes the list.
@@ -72,12 +111,30 @@ export default function App() {
   const [inviteToken, setInviteToken] = useState<string | null>(initialInviteToken);
   const [authModalMode, setAuthModalMode] = useState<'signup' | 'login' | null>(null);
   const [sandboxDraftNotes, setSandboxDraftNotes] = useState<string | undefined>(undefined);
+  const [oauthError, setOauthError] = useState<string | null>(null);
 
   // On mount, if we restored a session from localStorage, validate the token
   // against /api/auth/me and refresh the workspace list. On 401 we drop the
   // stale session and fall back to the landing page; on success we stay in
   // the workspace.
   useEffect(() => {
+    // OAuth callback takes precedence over the persisted-session check;
+    // both run at most once.
+    if (window.location.search.includes('oauth_')) {
+      void consumeOAuthCallback(
+        (u, t) => {
+          setUser(u);
+          setToken(t);
+          writePersistedSession({ user: u, token: t });
+          setView('workspace');
+          setOauthError(null);
+        },
+        (msg) => {
+          setOauthError(msg);
+        }
+      );
+      return;
+    }
     if (!initial) return;
     let cancelled = false;
     (async () => {
@@ -258,11 +315,30 @@ export default function App() {
           }}
         />
       ) : (
-        <LandingWebsite
-          currentUser={user}
-          onOpenAuth={(mode) => setAuthModalMode(mode)}
-          onEnterWorkspace={handleEnterWorkspace}
-        />
+        <>
+          {oauthError && (
+            <div className="fixed top-0 inset-x-0 z-30 px-4 pt-4">
+              <div
+                role="alert"
+                className="max-w-md mx-auto px-4 py-3 text-xs text-red-700 bg-red-50 border border-red-200 rounded-lg shadow-sm flex items-start justify-between gap-3"
+              >
+                <span>OAuth sign-in failed: {oauthError}</span>
+                <button
+                  type="button"
+                  onClick={() => setOauthError(null)}
+                  className="font-semibold underline whitespace-nowrap"
+                >
+                  Dismiss
+                </button>
+              </div>
+            </div>
+          )}
+          <LandingWebsite
+            currentUser={user}
+            onOpenAuth={(mode) => setAuthModalMode(mode)}
+            onEnterWorkspace={handleEnterWorkspace}
+          />
+        </>
       )}
 
       {authModalMode && view !== 'invite' && (

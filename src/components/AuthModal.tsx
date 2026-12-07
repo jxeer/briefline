@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { X, ArrowRight, Loader2 } from 'lucide-react';
 import type { User } from '../types';
 
@@ -16,6 +16,20 @@ export function AuthModal({ initialMode, onClose, onSuccess }: AuthModalProps) {
   const [password, setPassword] = useState('');
   const [error, setError] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const [googleEnabled, setGoogleEnabled] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    fetch('/api/auth/oauth/providers')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data: { google?: boolean } | null) => {
+        if (!cancelled) setGoogleEnabled(Boolean(data?.google));
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -204,6 +218,51 @@ export function AuthModal({ initialMode, onClose, onSuccess }: AuthModalProps) {
             )}
           </button>
         </form>
+
+        {googleEnabled && (
+          <>
+            <div className="flex items-center gap-3 px-6 pb-4 text-xs text-neutral-400">
+              <div className="flex-1 h-px bg-neutral-200" />
+              <span className="font-medium uppercase tracking-wide">or</span>
+              <div className="flex-1 h-px bg-neutral-200" />
+            </div>
+            <div className="px-6 pb-6">
+              <button
+                type="button"
+                onClick={() => {
+                  window.location.href = '/api/auth/oauth/google/start';
+                }}
+                className="w-full px-3.5 py-2.5 text-sm font-medium text-neutral-800 bg-white border border-neutral-300 rounded-lg hover:bg-neutral-50 inline-flex items-center justify-center gap-2"
+              >
+                <svg
+                  aria-hidden="true"
+                  width="16"
+                  height="16"
+                  viewBox="0 0 18 18"
+                  xmlns="http://www.w3.org/2000/svg"
+                >
+                  <path
+                    fill="#4285F4"
+                    d="M17.64 9.2c0-.64-.06-1.25-.17-1.84H9v3.48h4.84a4.14 4.14 0 0 1-1.79 2.71v2.26h2.9c1.7-1.56 2.69-3.87 2.69-6.61z"
+                  />
+                  <path
+                    fill="#34A853"
+                    d="M9 18c2.43 0 4.46-.81 5.95-2.19l-2.9-2.26c-.81.54-1.84.86-3.05.86-2.35 0-4.34-1.59-5.05-3.71H.96v2.33A9 9 0 0 0 9 18z"
+                  />
+                  <path
+                    fill="#FBBC05"
+                    d="M3.95 10.7a5.4 5.4 0 0 1 0-3.4V4.97H.96a9 9 0 0 0 0 8.06l2.99-2.33z"
+                  />
+                  <path
+                    fill="#EA4335"
+                    d="M9 3.58c1.32 0 2.5.45 3.44 1.35l2.58-2.58A9 9 0 0 0 .96 4.97l2.99 2.33A5.4 5.4 0 0 1 9 3.58z"
+                  />
+                </svg>
+                Continue with Google
+              </button>
+            </div>
+          </>
+        )}
       </div>
     </div>
   );

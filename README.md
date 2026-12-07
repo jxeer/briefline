@@ -4,7 +4,7 @@
 
 Briefline is a single-binary web app that combines a public product website with an authenticated workspace. Paste a meeting transcript, get a list of owners + due dates + priorities, and dispatch the recap to your team via Slack Block Kit or per-attendee email digests.
 
-The landing page hosts a sandbox parser so visitors can try the extractor without signing up; the workspace requires an account and adds a Team Directory, saved drafts, Slack webhook destinations, and an audit log.
+The landing page hosts a sandbox parser so visitors can try the extractor without signing up; the workspace requires an account and adds a Team Directory, saved drafts, Slack webhook destinations, members + invites, scoped API tokens, and a full audit log.
 
 ## Features
 
@@ -16,7 +16,13 @@ The landing page hosts a sandbox parser so visitors can try the extractor withou
   1. Direct server dispatch when `SMTP_*` or `RESEND_API_KEY` is configured.
   2. Per-recipient RFC-2822 `.eml` files.
   3. One-click `mailto:` links.
-- **Audit log** — every dispatch (Slack or email) is recorded with status, recipient count, and detail.
+- **Multi-tenant workspaces** — every record is scoped to a workspace; a user can belong to several, switch via a top-bar dropdown, and create new ones.
+- **Members + invites** — invite via single-use token URL with optional Admin role; public `/invite/:token` redemption page handles sign-up / sign-in / accept.
+- **Self-service account management** — change name, email, password; rename / delete workspace; delete account (with last-Owner safeguards).
+- **Scoped API tokens** — create long-lived bearer tokens (`read` / `write` / `dispatch` scopes) for CLI / CI / integrations; the workspace middleware enforces scopes per request.
+- **Avatars** — JSON data-URL upload, server-side storage at `data/avatars/<userid>.<ext>`, initials fallback.
+- **Audit log** — every auth, profile, member, workspace, and dispatch event attributed to the actor's default workspace.
+- **Google OAuth** — opt-in via env vars; first-class sign-up / sign-in flow alongside password auth.
 - **Auth** — scrypt + salt password hashing, HMAC-signed 7-day session tokens, all workspace routes gated by `requireAuth`.
 
 ## Stack
@@ -68,7 +74,9 @@ All variables are optional unless noted. Briefline auto-detects what's configure
 | `SMTP_FROM`        | Optional `From:` header override; defaults to `Name <account email>`. |
 | `RESEND_API_KEY`   | Resend API key (alternative to SMTP for direct email dispatch).      |
 | `PORT`             | HTTP port (defaults to 3000).                                        |
-| `APP_URL`          | Public URL where the app is hosted (used for self-referential links). |
+| `APP_URL`          | Public URL where the app is hosted. Used for OAuth redirect URIs and self-referential links. |
+| `GOOGLE_CLIENT_ID` + `GOOGLE_CLIENT_SECRET` | When both are set, the auth modal surfaces a "Continue with Google" button. See the OAuth section below. |
+| `GOOGLE_REDIRECT_URI` | Defaults to `${APP_URL}/api/auth/oauth/google/callback`. Must match the Authorized redirect URI in your Google Cloud Console. |
 | `DISABLE_HMR`      | Set to `true` to disable Vite HMR + file watching (useful in agentic edit loops). |
 
 When neither `SMTP_*` nor `RESEND_API_KEY` is set, `/api/deliver/email` still succeeds but returns `.eml` + `mailto:` payloads you can send from your mail client.
@@ -101,6 +109,52 @@ All routes under `/api/` are JSON. Workspace routes require `Authorization: Bear
 
 ## Production deployment
 
+### Docker (any host)
+
+The included `Dockerfile` is a multi-stage build that produces a small production image. Build and run:
+
+```bash
+docker build -t briefline .
+docker run --rm -p 3000:3000 \
+  -e SESSION_SECRET=$(openssl rand -hex 32) \
+  -e APP_URL=https://briefline.example.com \
+  -v $(pwd)/data:/app/data \
+  briefline
+```
+
+Mount `/app/data` to a host volume so SQLite + uploaded avatars survive container restarts.
+
+### docker-compose (local dev with Mailpit)
+
+`docker-compose.yml` brings up the app alongside [Mailpit](https://github.com/axllent/mailpit) so you can actually exercise the `sent` email-dispatch path locally (no real SMTP required):
+
+```bash
+docker compose up --build
+```
+
+- Briefline on `http://localhost:3000`
+- Mailpit web UI on `http://localhost:8025` (any "sent" emails land here)
+- Uncomment the `SMTP_*` lines in `docker-compose.yml` to actually wire Mailpit into Briefline (default: disabled — emails still fall through to `.eml` + `mailto:`)
+
+### Fly.io
+
+The included `fly.toml` is a working launch config:
+
+```bash
+fly launch --copy-config --no-deploy
+fly volumes create briefline_data --size 1
+fly secrets set SESSION_SECRET=$(openssl rand -hex 32) APP_URL=https://briefline.fly.dev
+fly deploy
+```
+
+The volume holds `/app/data` (SQLite + avatars) so the DB survives redeploys.
+
+### Railway / Render / generic PaaS
+
+Point at the `Dockerfile`, expose port `3000`, set `SESSION_SECRET` and `APP_URL` as env vars, and mount a persistent volume at `/app/data`.
+
+### Bare Node
+
 1. Build the frontend: `npm run build`.
 2. Set `NODE_ENV=production` and `SESSION_SECRET=<long random hex>`.
 3. Run `npm start`. The server listens on `0.0.0.0:PORT` (default `3000`) and serves `dist/` as static assets with SPA fallback to `index.html`.
@@ -108,25 +162,57 @@ All routes under `/api/` are JSON. Workspace routes require `Authorization: Bear
 
 **Single-process caveat.** The SQLite store is safe under multi-process *reads* but writes serialize at the file-system level; for horizontal scale replace `data/briefline.sqlite` with a remote DB — the storage layer is isolated in `server/store.ts` and can be swapped without touching the routes.
 
+## OAuth (Google)
+
+Briefline ships with Google OAuth. To enable it:
+
+1. Go to [Google Cloud Console → APIs & Services → Credentials](https://console.cloud.google.com/apis/credentials).
+2. Create an **OAuth 2.0 Client ID** (Web application).
+3. Add `https://your-domain.com/api/auth/oauth/google/callback` as an Authorized redirect URI.
+4. Copy the Client ID + Client Secret into your environment:
+
+   ```bash
+   GOOGLE_CLIENT_ID=...   GOOGLE_CLIENT_SECRET=...
+   ```
+
+When both env vars are present, the auth modal surfaces a **Continue with Google** button. The flow:
+
+1. User clicks the button → redirected to `/api/auth/oauth/google/start`.
+2. Server redirects to Google's consent screen with a one-shot state token.
+3. Google redirects back to `/api/auth/oauth/google/callback?code=...&state=...`.
+4. Server exchanges the code for an access token, fetches the user profile, finds-or-creates the matching Briefline account, and redirects to `/?oauth_token=...`.
+5. Frontend reads `?oauth_token=`, calls `/api/auth/me` to fetch user info, persists the session, and lands the user in their workspace.
+
+If the Google email matches an existing Briefline account, that user is signed in (their existing password still works for fallback). If not, a new account is auto-created with a random password — the user can set a real password later via **Settings → Change Password**.
+
 ## Project layout
 
 ```
 briefline/
-├── server.ts                # Express app, routes, Vite middleware
+├── server.ts                # Express app, routes, Vite middleware, OAuth, scope guards
 ├── server/
-│   ├── store.ts             # JSON-backed persistence, password hashing, session tokens
+│   ├── store.ts             # SQLite-backed persistence, password hashing, session tokens, audit log
+│   ├── db.ts                # better-sqlite3 connection + versioned migrations (v1..v4)
 │   ├── parser.ts            # Rule-based + Gemini parser
-│   └── delivery.ts          # Slack Block Kit, SMTP/Resend dispatch, .eml + mailto fallback
+│   ├── delivery.ts          # Slack Block Kit, SMTP/Resend dispatch, .eml + mailto fallback
+│   ├── ratelimit.ts         # In-memory per-IP rate limiter
+│   ├── oauth.ts             # Google OAuth helpers (state, token exchange, profile fetch)
+│   └── paths.ts             # Avatar dir + size constants
 ├── src/
-│   ├── App.tsx              # Top-level view switcher (Landing ↔ Workspace) + auth hydration
+│   ├── App.tsx              # View switcher (Landing ↔ Workspace ↔ Invite) + auth/OAuth hydration
 │   ├── components/
 │   │   ├── LandingWebsite.tsx
 │   │   ├── Workspace.tsx
-│   │   └── AuthModal.tsx
+│   │   ├── InviteRedeem.tsx  # /invite/:token redemption page
+│   │   └── AuthModal.tsx    # Signup/login with optional Google button
 │   ├── assets/images/       # Hero + portrait avatars (bundled into dist/ at build time)
 │   └── types.ts             # Mirror of server types
-├── index.html               # Vite entry
-├── vite.config.ts           # Tailwind v4 + custom src/assets -> dist/src/assets copy plugin
-└── data/
-    └── briefline-store.json # Auto-created on first write (gitignored)
+├── tests/                   # node:test suites (parser, auth, workspace, profile, members, tokens, oauth)
+├── .github/workflows/ci.yml # Lint + test on push/PR; live Gemini test if secret is set
+├── Dockerfile               # Multi-stage production image
+├── docker-compose.yml       # App + Mailpit for local SMTP testing
+├── fly.toml                 # Fly.io launch config (volume for SQLite + avatars)
+└── data/                    # Auto-created at runtime; gitignored
+    ├── briefline.sqlite     # Main database (WAL + SHM alongside)
+    └── avatars/             # Uploaded avatar files
 ```

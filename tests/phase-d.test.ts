@@ -332,6 +332,128 @@ test('Members cannot create or list API tokens', async () => {
   assert.equal(list.status, 403);
 });
 
+// ---------------------------------------------------------------------------
+// F.5 — API token scope enforcement
+// ---------------------------------------------------------------------------
+
+async function createScopedToken(
+  su: SignedUp,
+  label: string,
+  scopes: string[]
+): Promise<string> {
+  const r = await jsonRequest(`/api/workspaces/${su.workspaceId}/api-tokens`, {
+    method: 'POST',
+    token: su.token,
+    body: { label, scopes },
+  });
+  assert.equal(r.status, 201);
+  return (r.body.token as { token: string }).token;
+}
+
+test('read-only token can list but cannot save meetings', async () => {
+  const su = await signUp('Scope Read');
+  const readToken = await createScopedToken(su, 'ro', ['read']);
+  // GET /api/meetings -> 200 with read scope.
+  const list = await jsonRequest('/api/meetings', { token: readToken });
+  assert.equal(list.status, 200);
+  // POST /api/meetings -> 403 (needs write).
+  const save = await jsonRequest('/api/meetings', {
+    method: 'POST',
+    token: readToken,
+    body: {
+      title: 'Read-only attempt',
+      meetingDate: '2026-12-07',
+      rawNotes: 'nope',
+      summary: '',
+      parserMode: 'rules',
+      status: 'draft',
+      actionItems: [],
+    },
+  });
+  assert.equal(save.status, 403);
+  assert.match(save.body.error as string, /missing required scope.*write/i);
+});
+
+test('write token can save but cannot dispatch Slack/email', async () => {
+  const su = await signUp('Scope Write');
+  const writeToken = await createScopedToken(su, 'rw', ['read', 'write']);
+
+  // Save a meeting — should work.
+  const save = await jsonRequest('/api/meetings', {
+    method: 'POST',
+    token: writeToken,
+    body: {
+      title: 'Write-only meeting',
+      meetingDate: '2026-12-07',
+      rawNotes: 'x',
+      summary: '',
+      parserMode: 'rules',
+      status: 'draft',
+      actionItems: [
+        {
+          id: 'a',
+          task: 'send email',
+          assigneeName: 'Maya',
+          assigneeEmail: 'maya@example.com',
+          slackHandle: '',
+          dueDate: 'Friday',
+          priority: 'medium',
+          context: '',
+          selected: true,
+          completed: false,
+        },
+      ],
+    },
+  });
+  assert.equal(save.status, 200);
+
+  // Dispatch email — should fail because dispatch scope is missing.
+  const email = await jsonRequest('/api/deliver/email', {
+    method: 'POST',
+    token: writeToken,
+    body: {
+      meetingTitle: 'Write-only meeting',
+      meetingDate: '2026-12-07',
+      summary: '',
+      items: [
+        {
+          id: 'a',
+          task: 'send email',
+          assigneeName: 'Maya',
+          assigneeEmail: 'maya@example.com',
+          slackHandle: '',
+          dueDate: 'Friday',
+          priority: 'medium',
+          context: '',
+          selected: true,
+          completed: false,
+        },
+      ],
+    },
+  });
+  assert.equal(email.status, 403);
+  assert.match(email.body.error as string, /missing required scope.*dispatch/i);
+});
+
+test('session tokens bypass scope checks', async () => {
+  const su = await signUp('Scope Session');
+  // No scope required; session tokens can do anything the role allows.
+  const save = await jsonRequest('/api/meetings', {
+    method: 'POST',
+    token: su.token,
+    body: {
+      title: 'Session save',
+      meetingDate: '2026-12-07',
+      rawNotes: 'x',
+      summary: '',
+      parserMode: 'rules',
+      status: 'draft',
+      actionItems: [],
+    },
+  });
+  assert.equal(save.status, 200);
+});
+
 // Cleanup helper: tests should not leave avatars in the avatar dir, but
 // since we use the DB-backed path under DATA_DIR/avatars, we wipe it after.
 test.after(() => {

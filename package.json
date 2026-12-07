@@ -10,8 +10,8 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
-    "test": "node --import tsx --test tests/parser.test.ts tests/auth.test.ts tests/workspace.test.ts tests/profile.test.ts tests/members.test.ts tests/phase-d.test.ts",
-    "test:watch": "node --import tsx --test --watch tests/parser.test.ts tests/auth.test.ts tests/workspace.test.ts tests/profile.test.ts tests/members.test.ts tests/phase-d.test.ts"
+    "test": "node --import tsx --test tests/parser.test.ts tests/auth.test.ts tests/workspace.test.ts tests/profile.test.ts tests/members.test.ts tests/phase-d.test.ts tests/oauth.test.ts",
+    "test:watch": "node --import tsx --test --watch tests/parser.test.ts tests/auth.test.ts tests/workspace.test.ts tests/profile.test.ts tests/members.test.ts tests/phase-d.test.ts tests/oauth.test.ts"
   },
   "dependencies": {
     "@google/genai": "^3.7.0",

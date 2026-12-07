@@ -1,0 +1,52 @@
+# Local development stack: Briefline + Mailpit SMTP testing server.
+#   - Briefline on http://localhost:3000
+#   - Mailpit web UI on http://localhost:8025
+#
+# To exercise the `sent` email-dispatch path locally, configure the app
+# container with these env vars:
+#   SMTP_HOST=mailpit
+#   SMTP_PORT=1025
+#   SMTP_USER=anything
+#   SMTP_PASS=anything
+#   SMTP_FROM="Briefline <briefline@local>"
+#
+# Any email the app "sends" lands in the Mailpit web UI.
+# Run: `docker compose up --build`
+
+services:
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: briefline
+    ports:
+      - "3000:3000"
+    environment:
+      NODE_ENV: "production"
+      PORT: "3000"
+      # Uncomment + restart to enable live email delivery into Mailpit.
+      # SMTP_HOST: "mailpit"
+      # SMTP_PORT: "1025"
+      # SMTP_USER: "briefline"
+      # SMTP_PASS: "briefline"
+      # SMTP_FROM: "Briefline <briefline@local>"
+      # Set GEMINI_API_KEY via `docker compose run -e GEMINI_API_KEY=...`
+      # or by writing it to .env (loaded by compose automatically).
+    volumes:
+      # SQLite file + uploaded avatars persist across container restarts.
+      - ./data:/app/data
+    depends_on:
+      - mailpit
+    restart: unless-stopped
+
+  mailpit:
+    image: axllent/mailpit:latest
+    container_name: briefline-mailpit
+    ports:
+      - "1025:1025"  # SMTP
+      - "8025:8025"  # Web UI
+    environment:
+      MP_MAX_MESSAGES: 5000
+      MP_SMTP_AUTH_ACCEPT_ANY: 1
+      MP_SMTP_AUTH_ALLOW_INSECURE: 1
+    restart: unless-stopped

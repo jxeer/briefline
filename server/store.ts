@@ -274,6 +274,31 @@ export function findUserById(id: string): StoredUser | undefined {
   return row ? rowToUser(row) : undefined;
 }
 
+/**
+ * Find a user by email; if not present, create one with a random
+ * (unusable) password and the supplied name + email. The random password
+ * means OAuth-only users can't fall back to email/password login until they
+ * use the Change Password endpoint to set one.
+ */
+export function findOrCreateOAuthUser(
+  email: string,
+  displayName: string
+): StoredUser {
+  const existing = findUserByEmail(email);
+  if (existing) return existing;
+  // Workspace name derived from the email domain so each new OAuth signup
+  // gets its own first workspace.
+  const domain = email.split('@')[1] ?? '';
+  const workspaceName = domain
+    ? `${domain.split('.')[0]}'s Workspace`
+    : `${displayName.split(' ')[0]}'s Workspace`;
+  const password = crypto.randomBytes(24).toString('base64url');
+  createUser({ name: displayName, email, workspaceName, password });
+  const created = findUserByEmail(email);
+  if (!created) throw new Error('OAuth user creation did not persist.');
+  return created;
+}
+
 // ---------------------------------------------------------------------------
 // Workspace + membership helpers
 // ---------------------------------------------------------------------------
