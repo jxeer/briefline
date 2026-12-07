@@ -1,0 +1,6 @@
+{
+  "name": "Briefline",
+  "description": "Auto-generate assigned action items from meeting notes and deliver follow-ups to attendees via Email or Slack.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
