@@ -49,6 +49,8 @@ The first time you sign up a new account, Briefline seeds your workspace with th
 | `npm run build`    | Build the React frontend into `dist/`.                     |
 | `npm run start`    | Run the production server (`NODE_ENV=production tsx server.ts`); serve `dist/`. |
 | `npm run lint`     | TypeScript typecheck (`tsc --noEmit`).                    |
+| `npm test`         | Run unit + integration tests (`tests/*.test.ts`).         |
+| `npm run test:watch` | Re-run tests on file changes.                           |
 | `npm run clean`    | Remove `dist/` and `server.js`.                           |
 
 ## Environment variables

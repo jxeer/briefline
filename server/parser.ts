@@ -89,11 +89,22 @@ export function parseNotesRuleBased(
       /^[-*•]?\s*\[[ xX]?\]/.test(line) ||
       /^(?:[-*•]\s*)?(?:TODO|Action Item|Action|AI|Follow-?up|Next Step)\s*:/i.test(line);
 
+    // Strip the explicit-task prefix once so commitment / colon-assignee
+    // patterns can match against the remaining content. The original `line`
+    // is preserved for context capture; only the matching surface is
+    // narrowed. Examples that this unlocks:
+    //   "TODO: Sarah Chen to ship by Friday"  -> assignee = Sarah Chen
+    //   "Action: David Park to deploy by Mon" -> assignee = David Park
+    const strippedLine = line.replace(
+      /^(?:[-*•]\s*)?(?:TODO|Action Item|Action|AI|Follow-?up|Next Step)\s*:\s*/i,
+      ''
+    );
+
     const mentionMatch = line.match(/@([A-Z][a-z]+(?:\s+[A-Z][a-z]+)?|[a-zA-Z0-9._-]+)/);
-    const commitmentMatch = line.match(
+    const commitmentMatch = strippedLine.match(
       /^[-*•\s]*([A-Z][a-z]+(?:\s+[A-Z][a-z]+)?)\s+(?:will|to|needs to|should|is going to|assigned to)\s+(.+)$/i
     );
-    const colonAssigneeMatch = line.match(
+    const colonAssigneeMatch = strippedLine.match(
       /^[-*•\s]*(?:\[ \]\s*)?([A-Z][a-z]+(?:\s+[A-Z][a-z]+)?)\s*:\s+(.+)$/
     );
     const ownerTagMatch = line.match(/\((?:owner|assignee|@)\s*:?\s*([^)]+)\)/i);
@@ -114,7 +125,15 @@ export function parseNotesRuleBased(
     }
 
     let assigneeName = 'Unassigned';
-    let workingText = line;
+    // Strip explicit-task prefixes ("TODO:", "Action:", "Follow-up:", …)
+    // before matching, so "TODO: Sarah to ship by Friday" still resolves
+    // Sarah as the assignee instead of falling through to "Unassigned".
+    // isExplicitTask above already recognized the prefix for actionability;
+    // stripping it here only affects assignee/due-date parsing.
+    let workingText = line.replace(
+      /^(?:[-*•]\s*)?(?:TODO|Action Item|Action|AI|Follow-?up|Next Step)\s*:\s*/i,
+      ''
+    );
 
     if (ownerTagMatch) {
       assigneeName = ownerTagMatch[1].trim();

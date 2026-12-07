@@ -48,9 +48,9 @@
 
 ### Phase 3 — Hardening (optional)
 
-- [ ] **P3.1 Add parser unit tests** — cover `parseNotesRuleBased` cases: `@mentions`, `TODO:`, `Name will…`, `Attendees:` header, due-date extraction, priority normalization, directory matching.
-- [ ] **P3.2 Document multi-process caveat** — file-store write race (`server/store.ts:124`) is mitigated by atomic rename but not safe for multi-process deploys. Add a README note recommending single-process hosting or a future DB migration.
-- [ ] **P3.3 Add tests for auth flows** — signup, login, `/api/auth/me`, expired-token rejection.
+- [x] **P3.1 Add parser unit tests** — 20 cases in `tests/parser.test.ts` covering `@mentions`, `TODO:`, `Name will…`, `Name: …` colon form, `(owner: …)` tag, `- [ ]` bullets, `Attendees:` / `Participants:` headers, due-date patterns (`Friday`, `Dec 12`, `tomorrow`, `EOD`, `(due Monday)`, `next Tuesday`), priority normalization, directory alias + first-name matching, summary fallback. Surfaced a real parser bug along the way: `TODO: Sarah Chen to ship…` previously fell through to "Unassigned" because the prefix consumed the position the commitment regex needed; fixed in `server/parser.ts:92-109` by stripping the prefix once before commitment/colon matching. `npm test` -> 20/20 pass.
+- [x] **P3.2 Document multi-process caveat** — already covered in P2.1 (`README.md:107`) and in the module header at `server/ratelimit.ts:10`. The README explicitly says: "If you need horizontal scale, migrate to SQLite or Postgres — the storage layer is isolated in `server/store.ts` and can be swapped without touching the routes."
+- [x] **P3.3 Add tests for auth flows** — 12 cases in `tests/auth.test.ts` covering health probe, signup (success / short password / invalid email / duplicate email), login (success / wrong password / rate-limit cap at 10 attempts/15min), and `/api/auth/me` (valid token / missing header / malformed token / forged signature). Tests use `createApp()` (newly exported from `server.ts`) on an ephemeral port so they exercise the real Express middleware stack — rate limiter, JSON parser, `requireAuth`, etc. `npm test` -> 32/32 pass.
 
 ## Notes for future sessions
 

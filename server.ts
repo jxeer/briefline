@@ -1,7 +1,8 @@
 import 'dotenv/config';
-import express, { type NextFunction, type Request, type Response } from 'express';
+import express, { type Express, type NextFunction, type Request, type Response } from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { createServer as createViteServer } from 'vite';
 import {
   addAttendee,
@@ -69,7 +70,7 @@ function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): voi
   next();
 }
 
-async function startServer() {
+async function startServer(): Promise<Express> {
   const app = express();
   app.use(express.json({ limit: '1mb' }));
 
@@ -481,13 +482,31 @@ async function startServer() {
     });
   }
 
-  const PORT = Number(process.env.PORT || 3000);
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Briefline server listening on http://0.0.0.0:${PORT}`);
-  });
+  return app;
 }
 
-startServer().catch((err) => {
-  console.error('Server failed to start:', err);
-  process.exit(1);
-});
+// Build the Express app + wire routes without binding a port. Exported so
+// tests can run the same route handlers against an ephemeral port without
+// spawning a child process.
+export async function createApp(): Promise<Express> {
+  return startServer();
+}
+
+// Only start listening when this file is the program entry point. When
+// imported by `tests/*.test.ts`, we just want the app builder, not a
+// background HTTP server.
+const isMainModule =
+  process.argv[1] !== undefined &&
+  import.meta.url === pathToFileURL(process.argv[1]).href;
+
+if (isMainModule) {
+  startServer().then((app) => {
+    const PORT = Number(process.env.PORT || 3000);
+    app.listen(PORT, '0.0.0.0', () => {
+      console.log(`Briefline server listening on http://0.0.0.0:${PORT}`);
+    });
+  }).catch((err) => {
+    console.error('Server failed to start:', err);
+    process.exit(1);
+  });
+}
