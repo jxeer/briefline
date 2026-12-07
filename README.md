@@ -109,17 +109,106 @@ All routes under `/api/` are JSON. Workspace routes require `Authorization: Bear
 
 ## Production deployment
 
-> **Vercel and other serverless platforms are not supported.** Briefline is a
-> stateful server: it writes to `data/briefline.sqlite` (SQLite database) and
-> `data/avatars/<userid>.<ext>` (uploaded avatar files). Serverless filesystems
-> are ephemeral — every cold start would wipe the database and break avatar
-> uploads. The supported targets below all run Briefline as a long-lived
-> process with a persistent volume.
+Briefline runs as either a **stateful server** (Fly.io, Railway, Docker,
+bare Node) **or as a serverless function on Vercel**. Pick the path that
+matches your platform; the codebase supports both out of the box.
 
-The fastest path is **Fly.io** (free tier, ~5 min from clone to live URL).
-Bare Node and Docker work anywhere you have a Linux host.
+| Target | When to use it |
+|---|---|
+| **Vercel** | You want zero-config deploys with edge caching and per-request billing. Requires a Turso database + Vercel Blob + Upstash Redis (free tiers all available). |
+| **Fly.io** | You want a long-running VM with a persistent SQLite volume. Best free tier for hobby projects. |
+| **Railway / Render** | One-click deploy with persistent disk; same path as Fly.io. |
+| **Docker / bare Node** | Self-hosted. Mount a persistent volume for `./data`. |
+
+### Vercel (serverless)
+
+1. **Create a Turso database** — `brew install turso` (or `curl -fsSL https://get.turso.sh/install.sh | bash`), then:
+   ```bash
+   turso auth signup
+   turso db create briefline
+   turso db tokens create briefline   # copy the write token
+   ```
+   Copy the `libsql://...` URL and the auth token.
+
+2. **Create a Vercel Blob store** — Vercel dashboard → Storage → Create → Blob → Read & Write token. Copy `BLOB_READ_WRITE_TOKEN`.
+
+3. **Create an Upstash Redis** — https://upstash.com → Create database (free tier, regional). Copy the REST URL and token.
+
+4. **Deploy to Vercel** —
+   ```bash
+   npm install -g vercel
+   vercel link
+   vercel env add TURSO_DATABASE_URL       # paste libsql://...
+   vercel env add TURSO_AUTH_TOKEN         # paste the token
+   vercel env add BLOB_READ_WRITE_TOKEN    # paste the Vercel Blob token
+   vercel env add UPSTASH_REDIS_REST_URL
+   vercel env add UPSTASH_REDIS_REST_TOKEN
+   vercel env add SESSION_SECRET           # $(openssl rand -hex 32)
+   vercel env add APP_URL                  # https://<project>.vercel.app
+   vercel --prod
+   ```
+   The included `vercel.json` configures `api/index.ts` as the function entry point and rewrites everything else to the built `dist/` SPA.
+
+The OAuth callback URL is `${APP_URL}/api/auth/oauth/google/callback` — add it to your Google Cloud Console's Authorized redirect URIs.
+
+### Fly.io (stateful, no external services)
+
+For a self-contained deploy with no third-party accounts to create, use Fly.io:
+
+```bash
+brew install flyctl   # or: https://fly.io/docs/hands-on/install-flyctl
+fly auth signup
+fly launch --copy-config --no-deploy
+fly volumes create briefline_data --size 1
+fly secrets set SESSION_SECRET=$(openssl rand -hex 32) APP_URL=https://briefline.fly.dev
+fly deploy
+```
+
+The included `fly.toml` mounts a persistent volume at `/app/data` so the local SQLite database and uploaded avatars survive redeploys. No Turso / Blob / Redis required.
+
+### Railway / Render / generic PaaS
+
+Point at the `Dockerfile`, expose port `3000`, set `SESSION_SECRET` and `APP_URL` as env vars, and mount a persistent volume at `/app/data`.
+
+### docker-compose (local dev with Mailpit)
+
+`docker-compose.yml` brings up the app alongside [Mailpit](https://github.com/axllent/mailpit) so you can actually exercise the `sent` email-dispatch path locally (no real SMTP required):
+
+```bash
+docker compose up --build
+```
+
+- Briefline on `http://localhost:3000`
+- Mailpit web UI on `http://localhost:8025` (any "sent" emails land here)
+- Uncomment the `SMTP_*` lines in `docker-compose.yml` to actually wire Mailpit into Briefline (default: disabled — emails still fall through to `.eml` + `mailto:`)
 
 ### Docker (any host)
+
+The included `Dockerfile` is a multi-stage build that produces a small production image. Build and run:
+
+```bash
+docker build -t briefline .
+docker run --rm -p 3000:3000 \
+  -e SESSION_SECRET=$(openssl rand -hex 32) \
+  -v $(pwd)/data:/app/data \
+  briefline
+```
+
+Mount `/app/data` to a host volume so SQLite + uploaded avatars survive container restarts.
+
+### Bare Node
+
+1. Build the frontend: `npm run build`.
+2. Set `NODE_ENV=production` and `SESSION_SECRET=<long random hex>`.
+3. Run `npm start`. The server listens on `0.0.0.0:PORT` (default `3000`) and serves `dist/` as static assets with SPA fallback to `index.html`.
+4. Behind a reverse proxy, terminate TLS there and forward to port `3000`.
+
+**Single-process caveat.** When running with the default local SQLite
+backend (`./data/briefline.sqlite`), writes serialize at the file-system
+level. For multi-process / multi-replica deployments, point
+`TURSO_DATABASE_URL` at a Turso (or other libSQL) server instead — the
+store layer is isolated in `server/store.ts` and works against any
+libSQL-compatible backend with no code changes.
 
 The included `Dockerfile` is a multi-stage build that produces a small production image. Build and run:
 

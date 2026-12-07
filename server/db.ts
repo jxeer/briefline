@@ -1,24 +1,43 @@
-import Database from 'better-sqlite3';
-import fs from 'node:fs';
-import path from 'node:path';
+import { createClient, type Client } from '@libsql/client';
 
 // ---------------------------------------------------------------------------
-// SQLite connection + schema migration.
+// Database connection + schema migration.
 //
-// On first boot, `briefline.sqlite` is created (or opened) and every DDL
-// statement in `MIGRATIONS` runs inside a single transaction. The schema is
-// intentionally versioned so future migrations can extend it without losing
-// data — append a new `MIGRATIONS` entry rather than editing an existing one.
+// Uses @libsql/client under the hood. Two modes are supported:
+//   - Remote (production / Vercel): set TURSO_DATABASE_URL to a
+//     libsql:// URL and TURSO_AUTH_TOKEN to the Turso write token.
+//     The client opens an HTTPS connection on every call (cheap; Turso is
+//     a libSQL server optimized for this).
+//   - Local (dev / tests): omit the env vars and pass `url: ':memory:'`
+//     for tests, or `url: 'file:./data/briefline.sqlite'` for a local
+//     SQLite file (used by the Docker / Fly.io / Railway recipes where
+//     a persistent volume is mounted).
 //
-// The same module is used by the production server, the dev server, and the
-// test harness. Tests that need an isolated DB call `openDatabase(':memory:')`
-// directly; the rest of the app uses the exported `db` singleton.
+// All migrations run on boot in a single batch; the `schema_version`
+// meta-table tracks which sets have been applied. Each migration is
+// appended as a new entry below — never edit an existing one.
 // ---------------------------------------------------------------------------
 
 export type Role = 'owner' | 'admin' | 'member';
 
-export const DATA_DIR = path.resolve(process.cwd(), 'data');
-const DB_PATH = path.resolve(DATA_DIR, 'briefline.sqlite');
+export const DATA_DIR = (() => {
+  // Only relevant for the local file mode; kept exported for symmetry
+  // with the legacy better-sqlite3 layout.
+  try {
+    // Use require to avoid an import cycle in this module.
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    return require('node:path').resolve(process.cwd(), 'data');
+  } catch {
+    return '';
+  }
+})();
+
+export function resolveDatabaseUrl(): string {
+  const url = process.env.TURSO_DATABASE_URL?.trim();
+  if (url) return url;
+  // Default to in-memory. Callers (mainly tests) override via openDatabase().
+  return ':memory:';
+}
 
 const MIGRATIONS: string[] = [
   // v1 — initial schema.
@@ -145,13 +164,14 @@ const MIGRATIONS: string[] = [
   CREATE INDEX IF NOT EXISTS idx_invites_workspace_created
     ON invites(workspace_id, created_at);
   `,
-  // v4 — avatar + API tokens (Phase D).
-  //   - users.avatar_ext: file extension for the uploaded avatar image
-  //     (NULL = use initials fallback)
-  //   - api_tokens: long-lived workspace-scoped bearer tokens for the CLI /
-  //     integrations story. The raw token is never stored — only its HMAC.
+  // v4 — avatar (pathname into object storage) + API tokens.
+  //   - users.avatar_pathname: storage key for the uploaded avatar
+  //     image (e.g. "avatars/usr_abc.png" in Vercel Blob). NULL = use
+  //     initials fallback.
+  //   - api_tokens: long-lived workspace-scoped bearer tokens. The raw
+  //     token is never stored — only its HMAC.
   `
-  ALTER TABLE users ADD COLUMN avatar_ext TEXT;
+  ALTER TABLE users ADD COLUMN avatar_pathname TEXT;
 
   CREATE TABLE IF NOT EXISTS api_tokens (
     id            TEXT PRIMARY KEY,
@@ -170,73 +190,98 @@ const MIGRATIONS: string[] = [
   CREATE INDEX IF NOT EXISTS idx_api_tokens_workspace_created
     ON api_tokens(workspace_id, created_at);
   `,
+  // v5 — avatar_url (public URL for remote-storage avatars).
+  //   NULL on local-disk uploads (we serve via /api/auth/avatar/:userId).
+  //   Set on Vercel Blob uploads (already a public URL; the route
+  //   redirects to it).
+  `
+  ALTER TABLE users ADD COLUMN avatar_url TEXT;
+  `,
 ];
 
-let _db: Database.Database | null = null;
+let _db: Client | null = null;
 
-function applyMigrations(database: Database.Database): void {
-  // Create a tiny meta table to track which migration sets have run.
-  database.exec(
+async function applyMigrations(database: Client): Promise<void> {
+  // Meta table for tracking applied migrations.
+  await database.execute(
     `CREATE TABLE IF NOT EXISTS schema_version (
        version     INTEGER PRIMARY KEY,
        applied_at  TEXT NOT NULL
      )`
   );
 
-  const currentVersion = (
-    database
-      .prepare('SELECT COALESCE(MAX(version), 0) AS v FROM schema_version')
-      .get() as { v: number }
-  ).v;
+  const row = await database.execute(
+    'SELECT COALESCE(MAX(version), 0) AS v FROM schema_version'
+  );
+  const currentVersion = Number((row.rows[0]?.v as number | null) ?? 0);
+  const now = new Date().toISOString();
 
   for (let i = currentVersion; i < MIGRATIONS.length; i++) {
     const sql = MIGRATIONS[i];
-    database.exec('BEGIN');
-    try {
-      database.exec(sql);
-      database
-        .prepare('INSERT INTO schema_version (version, applied_at) VALUES (?, ?)')
-        .run(i + 1, new Date().toISOString());
-      database.exec('COMMIT');
-    } catch (err) {
-      database.exec('ROLLBACK');
-      throw err;
-    }
+    // Use batch + 'write' mode so the DDL plus the meta-table insert
+    // commit atomically. Migrations are split on `;` so each statement
+    // lands in its own batch element.
+    const statements: Array<{ sql: string; args?: unknown[] }> = sql
+      .split(/;\s*\n/)
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0)
+      .map((s) => ({ sql: s }));
+    statements.push({
+      sql: 'INSERT INTO schema_version (version, applied_at) VALUES (?, ?)',
+      args: [i + 1, now],
+    });
+    // Cast to the libsql InStatement[] type — the args field is required
+    // by the type but optional in practice for statements with no params.
+    await database.batch(statements as Parameters<typeof database.batch>[0], 'write');
   }
-
-  // Enforce foreign keys on every connection. better-sqlite3 leaves them
-  // off by default; we want ON DELETE CASCADE to actually fire.
-  database.pragma('foreign_keys = ON');
 }
 
-export function openDatabase(filePath: string = DB_PATH): Database.Database {
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  const database = new Database(filePath);
-  database.pragma('journal_mode = WAL');
-  database.pragma('foreign_keys = ON');
-  applyMigrations(database);
+/** Open a database client. Pass `:memory:` for tests. */
+export function openDatabase(url: string = resolveDatabaseUrl()): Client {
+  const authToken = process.env.TURSO_AUTH_TOKEN?.trim();
+  const database = createClient(
+    authToken ? { url, authToken } : { url }
+  );
+  // Run migrations asynchronously — callers await getDb() or call
+  // ensureMigrations() before using the database. We deliberately do
+  // NOT block here because in serverless this is called at module load
+  // and a top-level await would slow every cold start.
+  void applyMigrations(database).catch((err) => {
+    console.error('Migration failed:', err);
+  });
   return database;
 }
 
 /**
- * Lazy singleton. The first call opens the on-disk database and runs
- * migrations. Tests should call `setDatabase()` with a `:memory:` instance
- * in their `before()` hook before any store call lands.
+ * Lazy singleton. First call opens the database and kicks off
+ * migrations in the background. Tests override with setDatabase().
  */
-export function getDb(): Database.Database {
+export function getDb(): Client {
   if (!_db) _db = openDatabase();
   return _db;
 }
 
 /** Override the singleton — used by tests. */
-export function setDatabase(database: Database.Database | null): void {
+export function setDatabase(database: Client | null): void {
   _db = database;
 }
 
 /** Close the singleton — used by tests for clean teardown. */
-export function closeDb(): void {
+export async function closeDb(): Promise<void> {
   if (_db) {
-    _db.close();
+    try {
+      _db.close();
+    } catch {
+      // ignore — close() may not exist on HTTP client
+    }
     _db = null;
   }
+}
+
+/** Awaits pending migrations on the singleton. Useful in tests. */
+export async function ensureMigrations(): Promise<void> {
+  if (!_db) _db = openDatabase();
+  // Re-run applyMigrations — it's a no-op once the schema_version table
+  // is up to date.
+  await applyMigrations(_db);
 }

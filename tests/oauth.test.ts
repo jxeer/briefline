@@ -99,17 +99,29 @@ test('getGoogleOAuthConfig derives redirectUri from APP_URL', () => {
 // State tokens
 // ---------------------------------------------------------------------------
 
-test('createOAuthState + consumeOAuthState round-trip exactly once', () => {
+test('createOAuthState + consumeOAuthState round-trip', () => {
+  // State tokens are stateless (HMAC-signed JWT-like payloads). The same
+  // token verifies successfully until its 10-minute expiry — there is no
+  // one-shot server-side tracking, which is intentional so the flow works
+  // on serverless runtimes without shared state storage.
   const s = createOAuthState();
   assert.equal(typeof s, 'string');
-  assert.ok(s.length > 30);
+  // Wire format: base64url(payload).base64url(hmac) — payload has nonce
+  // (22 base64url chars) + JSON wrapping; hmac is 43 chars. Total > 60.
+  assert.ok(s.length > 60, `unexpectedly short state: ${s.length} chars`);
+  assert.match(s, /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/);
   assert.equal(consumeOAuthState(s), true);
-  // Second consume fails — state is one-shot.
-  assert.equal(consumeOAuthState(s), false);
+  // Stateless tokens stay valid until expiry, not one-shot.
+  assert.equal(consumeOAuthState(s), true);
 });
 
-test('consumeOAuthState rejects unknown tokens', () => {
+test('consumeOAuthState rejects unknown / malformed tokens', () => {
   assert.equal(consumeOAuthState('not-a-real-state-token'), false);
+  // Wrong signature: valid base64url payload, garbage signature.
+  const payload = Buffer.from(
+    JSON.stringify({ nonce: 'x', exp: Date.now() + 60_000 })
+  ).toString('base64url');
+  assert.equal(consumeOAuthState(`${payload}.AAAA`), false);
 });
 
 // ---------------------------------------------------------------------------
@@ -125,6 +137,7 @@ test('buildGoogleAuthUrl embeds client_id, redirect_uri, scope, and state', () =
   assert.equal(parsed.origin, 'https://accounts.google.com');
   assert.equal(parsed.searchParams.get('client_id'), 'cid');
   assert.equal(parsed.searchParams.get('redirect_uri'), 'https://example.com/callback');
+  // buildGoogleAuthUrl is a thin wrapper — it passes the state verbatim.
   assert.equal(parsed.searchParams.get('state'), 'state-xyz');
   assert.equal(parsed.searchParams.get('response_type'), 'code');
   assert.match(parsed.searchParams.get('scope') ?? '', /openid/);
@@ -176,7 +189,12 @@ test('GET /api/auth/oauth/google/start redirects to accounts.google.com when con
   assert.match(location, /^https:\/\/accounts\.google\.com\//);
   const parsed = new URL(location);
   assert.equal(parsed.searchParams.get('client_id'), 'cid');
-  assert.equal(parsed.searchParams.get('state')?.length ?? 0, 43);
+  const stateParam = parsed.searchParams.get('state') ?? '';
+  // Stateless HMAC-signed state is base64url(payload).base64url(hmac);
+  // both parts are 43 base64url chars (the HMAC), the payload a bit less
+  // since JSON serializes compactly. Total > 60.
+  assert.match(stateParam, /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/);
+  assert.ok(stateParam.length > 60);
 
   delete process.env.GOOGLE_CLIENT_ID;
   delete process.env.GOOGLE_CLIENT_SECRET;

@@ -1,90 +1,138 @@
-import type { NextFunction, Request, Response } from 'express';
+import { Ratelimit } from '@upstash/ratelimit';
+import { Redis } from '@upstash/redis';
+import type { Request, Response, NextFunction } from 'express';
 
-/**
- * Per-key, fixed-window rate limiter for in-process Express deployments.
- *
- * Each (key, route) pair tracks `count` requests within a `windowMs` window.
- * When the count exceeds `max`, the middleware returns 429 with a
- * `Retry-After` header indicating seconds until the current window resets.
- *
- * Scope: this is intentionally a single-process, in-memory limiter. It is
- * appropriate for the default Briefline deployment (a single Node process
- * backed by a JSON file store). For multi-replica deployments, replace with
- * a shared store (e.g. Redis-backed `express-rate-limit`).
- */
+// ---------------------------------------------------------------------------
+// Rate limiting for serverless deployments.
+//
+// Production / Vercel: backed by Upstash Redis via @upstash/ratelimit. The
+// algorithm is a sliding window with a per-key (IP + route) bucket.
+//
+// Tests / local dev without Redis env vars: a no-op limiter that always
+// allows the request.
+//
+// The limiter factory can also be swapped out wholesale for tests via
+// setRateLimiterBackend() — used by tests/auth.test.ts to verify the
+// 429 path against a deterministic in-memory backend.
+// ---------------------------------------------------------------------------
 
 export interface RateLimitConfig {
-  // Time window in milliseconds. Counts reset at the end of each window.
   windowMs: number;
-  // Maximum allowed requests per window per key.
   max: number;
-  // Optional human-readable label used in the 429 message body.
-  label?: string;
+  label: string;
 }
 
-interface Bucket {
-  count: number;
-  resetAt: number;
+export type RateLimitResult =
+  | { allowed: true; remaining: number }
+  | { allowed: false; retryAfterSeconds: number };
+
+export interface Limiter {
+  check(key: string): Promise<RateLimitResult>;
 }
 
-const buckets = new Map<string, Bucket>();
+// One limiter per route label.
+const limiters = new Map<string, Limiter>();
 
-// Lazy GC: every 5 minutes drop buckets that have already expired.
-// Caps memory growth when many distinct IPs hit the limiter.
-const GC_INTERVAL_MS = 5 * 60 * 1000;
-let gcTimer: NodeJS.Timeout | null = null;
-function ensureGcTimer(): void {
-  if (gcTimer) return;
-  gcTimer = setInterval(() => {
-    const now = Date.now();
-    for (const [key, bucket] of buckets) {
-      if (bucket.resetAt <= now) buckets.delete(key);
-    }
-  }, GC_INTERVAL_MS);
-  // Don't keep the process alive just for GC.
-  gcTimer.unref?.();
+/** Test-only: wipe all cached limiters. */
+export function __resetRateLimiterForTesting(): void {
+  limiters.clear();
+}
+
+/**
+ * Test-only: install a custom limiter backend. Subsequent `rateLimit()`
+ * middleware will use it instead of Upstash. Pass `null` to restore the
+ * default behavior (Upstash if env vars set, no-op otherwise).
+ */
+export function setRateLimiterBackend(factory: ((cfg: RateLimitConfig) => Limiter) | null): void {
+  _backendFactory = factory;
+  limiters.clear();
+}
+
+let _backendFactory: ((cfg: RateLimitConfig) => Limiter) | null = null;
+
+function defaultBackend(cfg: RateLimitConfig): Limiter {
+  const url = process.env.UPSTASH_REDIS_REST_URL?.trim();
+  const token = process.env.UPSTASH_REDIS_REST_TOKEN?.trim();
+
+  if (!url || !token) {
+    return {
+      check: async () => ({ allowed: true, remaining: cfg.max }),
+    };
+  }
+
+  const redis = new Redis({ url, token });
+  const window = `${Math.max(1, Math.round(cfg.windowMs / 1000))} s` as const;
+  const real = new Ratelimit({
+    redis,
+    limiter: Ratelimit.slidingWindow(cfg.max, window),
+    analytics: false,
+    prefix: `briefline:${cfg.label}`,
+  });
+
+  return {
+    async check(key: string): Promise<RateLimitResult> {
+      const r = await real.limit(key);
+      if (r.success) {
+        return { allowed: true, remaining: r.remaining };
+      }
+      const waitMs = Math.max(0, r.reset - Date.now());
+      return { allowed: false, retryAfterSeconds: Math.ceil(waitMs / 1000) };
+    },
+  };
+}
+
+function getLimiter(config: RateLimitConfig): Limiter {
+  const cached = limiters.get(config.label);
+  if (cached) return cached;
+  const factory = _backendFactory ?? defaultBackend;
+  const limiter = factory(config);
+  limiters.set(config.label, limiter);
+  return limiter;
 }
 
 export function rateLimit(config: RateLimitConfig) {
-  const { windowMs, max, label = 'endpoint' } = config;
-  ensureGcTimer();
-
-  return function rateLimitMiddleware(
+  return async function rateLimitMiddleware(
     req: Request,
     res: Response,
     next: NextFunction
-  ): void {
-    // `req.ip` honours Express's `trust proxy` setting. Behind a reverse
-    // proxy the deployer should set `app.set('trust proxy', 1)` so that
-    // X-Forwarded-For is used; otherwise the limiter keys on the proxy IP.
-    const key = `${req.ip}|${req.path}`;
-    const now = Date.now();
-    const existing = buckets.get(key);
-
-    if (!existing || existing.resetAt <= now) {
-      buckets.set(key, { count: 1, resetAt: now + windowMs });
-      next();
-      return;
-    }
-
-    existing.count += 1;
-    if (existing.count > max) {
-      const retryAfterSeconds = Math.max(1, Math.ceil((existing.resetAt - now) / 1000));
-      res.setHeader('Retry-After', String(retryAfterSeconds));
+  ): Promise<void> {
+    // Look up the limiter per request so test-only backend swaps take
+    // effect (and so we don't capture a stale limiter at module init).
+    const limiter = getLimiter(config);
+    const key = `${req.ip ?? 'unknown'}|${req.path}`;
+    const result = await limiter.check(key);
+    if (!result.allowed) {
+      res.setHeader('Retry-After', String(result.retryAfterSeconds));
       res
         .status(429)
-        .json({ error: `Too many requests. Try again in ${retryAfterSeconds}s.` });
+        .json({ error: `Too many requests. Try again in ${result.retryAfterSeconds}s.` });
       return;
     }
-
     next();
   };
 }
 
 /**
- * Test/debug helper — clears the in-memory bucket store. Exposed so unit
- * tests (and the dev-only rate-limit probe) can reset state deterministically.
+ * Fixed-window in-memory limiter for tests. Mirrors the original behavior
+ * from before the Upstash migration so auth tests can verify the 429
+ * path without external infra.
  */
-export function __resetRateLimiterForTesting(): void {
-  buckets.clear();
+export function createInMemoryLimiter(config: RateLimitConfig): Limiter {
+  const buckets = new Map<string, { count: number; resetAt: number }>();
+  return {
+    async check(key: string): Promise<RateLimitResult> {
+      const now = Date.now();
+      const existing = buckets.get(key);
+      if (!existing || existing.resetAt <= now) {
+        buckets.set(key, { count: 1, resetAt: now + config.windowMs });
+        return { allowed: true, remaining: config.max - 1 };
+      }
+      existing.count += 1;
+      if (existing.count > config.max) {
+        const retryAfterSeconds = Math.max(1, Math.ceil((existing.resetAt - now) / 1000));
+        return { allowed: false, retryAfterSeconds };
+      }
+      return { allowed: true, remaining: config.max - existing.count };
+    },
+  };
 }

@@ -3,7 +3,11 @@ import assert from 'node:assert/strict';
 import type { AddressInfo } from 'node:net';
 import type { Server } from 'node:http';
 import { createApp } from '../server.ts';
-import { __resetRateLimiterForTesting } from '../server/ratelimit.ts';
+import {
+  __resetRateLimiterForTesting,
+  createInMemoryLimiter,
+  setRateLimiterBackend,
+} from '../server/ratelimit.ts';
 import { closeDb, openDatabase, setDatabase } from '../server/db.ts';
 
 // ---------------------------------------------------------------------------
@@ -150,22 +154,32 @@ test('login rejects wrong password with 401', async () => {
 });
 
 test('login rate limit caps at 10 attempts per 15 minutes', async () => {
-  const email = uniqueEmail();
-  await jsonRequest('/api/auth/signup', {
-    body: { name: 'Burst User', email, password: 'hunter2pw', workspaceName: 'w' },
-  });
-  let lastStatus = 0;
-  for (let i = 0; i < 12; i++) {
-    const r = await jsonRequest('/api/auth/login', {
-      body: { email, password: 'wrong' },
+  // Swap in a deterministic in-memory limiter so the test exercises the
+  // 429 path without depending on Upstash Redis env vars.
+  setRateLimiterBackend((cfg) => createInMemoryLimiter(cfg));
+  try {
+    const email = uniqueEmail();
+    await jsonRequest('/api/auth/signup', {
+      body: { name: 'Burst User', email, password: 'hunter2pw', workspaceName: 'w' },
     });
-    lastStatus = r.status;
-    if (lastStatus === 429) {
-      assert.match(r.body.error as string, /Too many requests/i);
-      return;
+    let lastStatus = 0;
+    let lastBody = '';
+    for (let i = 0; i < 12; i++) {
+      const r = await jsonRequest('/api/auth/login', {
+        body: { email, password: 'wrong' },
+      });
+      lastStatus = r.status;
+      lastBody = JSON.stringify(r.body);
+      if (lastStatus === 429) {
+        assert.match(r.body.error as string, /Too many requests/i);
+        return;
+      }
     }
+    assert.fail(`Expected a 429 after 10 attempts, last status was ${lastStatus} body=${lastBody}`);
+  } finally {
+    setRateLimiterBackend(null);
+    __resetRateLimiterForTesting();
   }
-  assert.fail(`Expected a 429 after 10 attempts, last status was ${lastStatus}`);
 });
 
 // ---------------------------------------------------------------------------

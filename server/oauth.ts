@@ -3,11 +3,23 @@ import crypto from 'node:crypto';
 // ---------------------------------------------------------------------------
 // Google OAuth helpers.
 //
-// The operator opts in by setting GOOGLE_CLIENT_ID + GOOGLE_CLIENT_SECRET.
-// When unset, `isGoogleOAuthEnabled()` is false and the UI hides the
-// "Sign in with Google" button. This module is a no-op without those env
-// vars so a deployment that doesn't want OAuth isn't affected.
+// Production: requires GOOGLE_CLIENT_ID + GOOGLE_CLIENT_SECRET. When unset
+// isGoogleOAuthEnabled() is false and the UI hides the OAuth button.
+//
+// State tokens are now stateless: each /start redirect signs an
+// HMAC-SHA256 over `{nonce, exp}` using SESSION_SECRET (the same key used
+// for session tokens). The /callback verifies the HMAC and the expiry.
+// This works on every serverless runtime without needing Redis or any
+// in-process state store.
 // ---------------------------------------------------------------------------
+
+const OAUTH_STATE_TTL_MS = 10 * 60 * 1000;
+
+// Reuse the session secret so OAuth state and session tokens come from the
+// same source. Falls back to a random per-process value (same convention as
+// session tokens) so dev mode works without any setup.
+const STATE_SECRET =
+  process.env.SESSION_SECRET?.trim() || crypto.randomBytes(32).toString('hex');
 
 export function getGoogleOAuthConfig(): {
   clientId: string;
@@ -27,31 +39,65 @@ export function isGoogleOAuthEnabled(): boolean {
   return getGoogleOAuthConfig() !== null;
 }
 
-const STATE_TTL_MS = 10 * 60 * 1000;
-const stateStore = new Map<string, { createdAt: number }>();
+// ---------------------------------------------------------------------------
+// Stateless state tokens.
+//
+// Wire format: base64url(payloadJson).base64url(hmac(payloadJson))
+// Payload: { nonce, exp } — exp is a unix-ms timestamp. nonce is 16 random
+// bytes; we don't strictly need it (HMAC already protects integrity) but
+// it makes the token string longer and reduces the chance of collision.
+// ---------------------------------------------------------------------------
 
-// Generate a 32-byte state token, store it for 10 minutes, and return it.
-// Caller must include the state in the redirect URL; the callback handler
-// validates the state via consumeOAuthState().
-export function createOAuthState(): string {
-  const state = crypto.randomBytes(32).toString('base64url');
-  stateStore.set(state, { createdAt: Date.now() });
-  // Sweep stale entries opportunistically.
-  for (const [key, value] of stateStore) {
-    if (Date.now() - value.createdAt > STATE_TTL_MS) stateStore.delete(key);
+interface StatePayload {
+  nonce: string;
+  exp: number;
+}
+
+function signState(payload: StatePayload): string {
+  const body = Buffer.from(JSON.stringify(payload)).toString('base64url');
+  const sig = crypto
+    .createHmac('sha256', STATE_SECRET)
+    .update(body)
+    .digest('base64url');
+  return `${body}.${sig}`;
+}
+
+function verifyState(token: string): StatePayload | null {
+  const parts = token.split('.');
+  if (parts.length !== 2) return null;
+  const [body, sig] = parts;
+  const expectedSig = crypto
+    .createHmac('sha256', STATE_SECRET)
+    .update(body)
+    .digest('base64url');
+  const sigBuf = Buffer.from(sig);
+  const expBuf = Buffer.from(expectedSig);
+  if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+    return null;
   }
-  return state;
+  try {
+    const payload = JSON.parse(Buffer.from(body, 'base64url').toString('utf8')) as StatePayload;
+    if (typeof payload.exp !== 'number' || payload.exp < Date.now()) return null;
+    return payload;
+  } catch {
+    return null;
+  }
 }
 
-// Returns true if the state token was issued recently enough to trust.
-// One-shot: deletes the entry on success so the same state can't be reused.
-export function consumeOAuthState(state: string): boolean {
-  const entry = stateStore.get(state);
-  if (!entry) return false;
-  stateStore.delete(state);
-  if (Date.now() - entry.createdAt > STATE_TTL_MS) return false;
-  return true;
+export function createOAuthState(): string {
+  const payload: StatePayload = {
+    nonce: crypto.randomBytes(16).toString('base64url'),
+    exp: Date.now() + OAUTH_STATE_TTL_MS,
+  };
+  return signState(payload);
 }
+
+export function consumeOAuthState(state: string): boolean {
+  return verifyState(state) !== null;
+}
+
+// Kept for tests that exercise the build/consume helpers directly.
+export const __oauthInternals = { signState, verifyState };
 
 export interface GoogleProfile {
   id: string;
