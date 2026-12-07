@@ -138,3 +138,125 @@ anyway — it comes from the root `tsconfig.json` `types: ["vite/client"]` entry
 function's dependency install cannot resolve because `vite` is a devDependency. A
 dedicated `api/tsconfig.json` would silence it.
 
+### Phase F — Shipping polish (completed 2026-12-06, commit `09f623f`)
+
+Not previously recorded here. Six follow-ups from the post-launch roadmap:
+
+- [x] **F.1 CI** — `.github/workflows/ci.yml`: Node 22, `npm ci`, `npm run lint`, `npm test`.
+      A live Gemini parser test runs only when `GEMINI_API_KEY` is present in repo secrets.
+- [x] **F.2 Container + PaaS configs** — multi-stage `Dockerfile` (non-root runtime),
+      `.dockerignore`, `fly.toml` with a 1 GB volume at `/app/data`, and per-platform
+      deploy recipes in the README (Docker, docker-compose, Fly.io, Railway/Render, bare Node).
+- [x] **F.3 Local SMTP** — `docker-compose.yml` adds Mailpit (`axllent/mailpit`) so the
+      "sent" email path can be exercised without a real SMTP server.
+- [x] **F.4 Live Gemini test** — `tests/parser-gemini.test.ts`, gated on `GEMINI_API_KEY`.
+- [x] **F.5 API-token scope enforcement** — `requireScope(...)` middleware in `server.ts`
+      applied to every workspace route; API tokens are bound to one workspace.
+- [x] **F.6 Google OAuth** — `server/oauth.ts` + `/api/auth/oauth/google/{start,callback}`
+      and a "Continue with Google" button in the auth modal, gated on env vars.
+
+## Phase 6 — Persistence restoration (P0, 2026-12-06)
+
+Session 3 audit of the live deployment found that **production was running on an
+in-memory database and losing every byte of user data on each cold start**. The root
+cause was not a deployment mistake but a code regression introduced by the Turso
+migration (commit `2ac82c2`).
+
+### The bug
+
+`resolveDatabaseUrl()` in `server/db.ts` returned `':memory:'` whenever
+`TURSO_DATABASE_URL` was unset. The `file:./data/briefline.sqlite` fallback described
+in the comments, the README and `.env.example` did not exist in code — no code path
+ever selected it. Consequences:
+
+- **Vercel**: the project had been recreated, losing its env vars, so the app ran on
+  `:memory:`. Verified: Turso was empty after a successful signup, and a probe account
+  disappeared entirely after ~5.5 minutes of idle (login -> 401 "Account not found").
+- **Docker / Fly.io / Railway / bare Node**: the entire "mount a volume for `./data`"
+  story in the README was inert. Verified locally: signup -> restart -> login -> 401.
+- Every test passed throughout, because every suite explicitly calls
+  `openDatabase(':memory:')` and therefore never exercised `resolveDatabaseUrl()`.
+
+### Fixes
+
+- [x] **6.1 Restore the file fallback** — `resolveDatabaseUrl()` now returns
+      `file:<DATA_DIR>/briefline.sqlite` for self-hosted runs, creating the directory
+      first. `DATA_DIR` also stopped using `require()` inside an ESM module (which
+      always threw, so it always resolved to `''`); it is now a plain `path.resolve`.
+- [x] **6.2 Fail loudly on ephemeral runtimes** — `isEphemeralRuntime()` detects Vercel
+      and Lambda (plus a `BRIEFLINE_REQUIRE_DB_URL` override). Without a remote URL
+      those runtimes now throw at boot instead of silently serving an empty database.
+      `api/index.ts` turns that into a `503` with the reason rather than an opaque 500.
+- [x] **6.3 `BRIEFLINE_DB_URL` override** — a single explicit escape hatch that takes
+      precedence over `TURSO_DATABASE_URL`. The test suite pins it to `:memory:` so a
+      stray `getDb()` can never touch a developer's real `data/briefline.sqlite`.
+- [x] **6.4 Migration-drift repair** — the runner tracks one integer version, but the
+      Turso rewrite changed the DDL of v1/v4 without bumping the numbers. Databases
+      created before that rewrite claim to be at v4 but carry the legacy
+      `users.avatar_ext` and **no** `users.avatar_pathname`, so the runner skipped v4
+      forever and every avatar query failed with "no such column". `COLUMN_REPAIRS` in
+      `server/db.ts` now checks `PRAGMA table_info` and adds the missing columns
+      idempotently. Verified against the local drifted database: `avatar_pathname`
+      appeared after the repair ran.
+- [x] **6.5 Database-backed avatars** — new `user_avatars` table (migration v6) and a
+      `DatabaseStorage` backend in `server/blob.ts`. Avatars now live in the database by
+      default, so they survive serverless cold starts and need no blob store. Vercel
+      Blob stays available via `BLOB_READ_WRITE_TOKEN`, local disk via `AVATAR_STORAGE=local`.
+- [x] **6.6 Database-backed rate limiting** — new `rate_limit_buckets` table
+      (migration v7). When Upstash Redis is not configured the limiter now uses a
+      single atomic `INSERT ... ON CONFLICT DO UPDATE ... RETURNING` against the
+      database, so the counters are shared by every serverless instance instead of
+      each instance keeping its own (or, as before, having no limit at all).
+      A failed limiter read fails **open** — it must never take login down.
+- [x] **6.7 `trust proxy`** — Express was never told to trust the proxy in front of
+      it, so `req.ip` was the proxy's own address and every visitor shared one
+      rate-limit bucket. Now `trust proxy` resolves to 1 on Vercel (right-most
+      `X-Forwarded-For` entry, so a client cannot spoof it), off by default
+      elsewhere, and `TRUST_PROXY` overrides it.
+- [x] **6.8 Regression tests** — new `tests/persistence.test.ts` (6 cases) covering
+      URL resolution per environment, the loud failure on ephemeral runtimes, an
+      account surviving a close/reopen of the database file *and* a full app restart,
+      the database limiter's 429 path, and an avatar round-trip through the database.
+      `tests/helpers.ts` installs a deterministic high-cap limiter for every suite so
+      the limiter stays exercised without blocking the tests.
+- [x] **6.9 Restore the production environment** — the Vercel project had been
+      recreated with **zero** env vars. `TURSO_DATABASE_URL`, `TURSO_AUTH_TOKEN`,
+      `SESSION_SECRET` and `APP_URL` are now set for production + preview, and the
+      project is pinned back to Node 22.x (it had drifted to 26.x, which also
+      contradicted `engines: >=20 <23`).
+- [x] **6.10 Deployed and verified** — production is live at
+      `https://briefline-flame.vercel.app`. A signup written through the deployed
+      function is now visible in the remote Turso database (1 user, 1 workspace,
+      4 attendees, 1 meeting, 1 audit row). Rate limiting now bites in production
+      too: 12 consecutive bad logins return `401` for the first 10 and `429` +
+      `Retry-After` for the rest (previously all 12 returned `401`). `npm test`
+      -> **102/102 pass**, `npm run lint` clean.
+- [x] **6.11 `tsx` is a production dependency** — `npm start` runs
+      `NODE_ENV=production tsx server.ts`, but `tsx` was only a devDependency.
+      The Docker runtime image survived `npm prune --omit=dev` only because
+      `vite` (a production dependency) happened to pull `tsx` in transitively.
+      `tsx` is now a direct production dependency and the unused
+      `@types/better-sqlite3` (the project moved to `@libsql/client` in Phase 5)
+      was dropped.
+
+### Still needed from the user (credentials only — no code changes)
+
+These features are implemented and work locally but are inert in production
+until the matching secrets are set on the Vercel project:
+
+- `GEMINI_API_KEY` — AI parser mode currently returns 502 in production
+  ("GEMINI_API_KEY is not set on the server"). Rules mode works.
+- `SMTP_HOST` / `SMTP_PORT` / `SMTP_USER` / `SMTP_PASS` / `SMTP_FROM` or
+  `RESEND_API_KEY` — email dispatch currently falls back to `.eml` + `mailto:`
+  (`/api/health` reports `emailConfig.configured: false`).
+- `GOOGLE_CLIENT_ID` + `GOOGLE_CLIENT_SECRET` — the "Continue with Google"
+  button is hidden (`/api/auth/oauth/providers` reports `{"google": false}`).
+
+Optional, now that the fallbacks exist:
+
+- `BLOB_READ_WRITE_TOKEN` (+ `AVATAR_STORAGE=blob`) to move avatars to Vercel's
+  CDN instead of the database.
+- `UPSTASH_REDIS_REST_URL` + `UPSTASH_REDIS_REST_TOKEN` to move rate limiting
+  from the database to a Redis sliding window.
+
+

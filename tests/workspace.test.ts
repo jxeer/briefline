@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import type { AddressInfo } from 'node:net';
 import type { Server } from 'node:http';
 import { createApp } from '../server.ts';
+import { installTestRateLimiter } from './helpers.ts';
 import { __resetRateLimiterForTesting } from '../server/ratelimit.ts';
 import { closeDb, openDatabase, setDatabase } from '../server/db.ts';
 
@@ -17,7 +18,7 @@ let server: Server | null = null;
 test.before(async () => {
   process.env.NODE_ENV = 'production';
   await setDatabase(openDatabase(':memory:'));
-  __resetRateLimiterForTesting();
+  installTestRateLimiter();
   const app = await createApp();
   await new Promise<void>((resolve) => {
     server = app.listen(0, '127.0.0.1', () => resolve());

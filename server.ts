@@ -80,6 +80,31 @@ const SIGNUP_LIMIT = rateLimit({ windowMs: 60 * 60 * 1000, max: 5, label: 'signu
 const LOGIN_LIMIT = rateLimit({ windowMs: 15 * 60 * 1000, max: 10, label: 'login' });
 const PARSE_LIMIT = rateLimit({ windowMs: 60 * 1000, max: 60, label: 'parse' });
 
+/**
+ * Resolve Express's `trust proxy` setting.
+ *
+ * `TRUST_PROXY` overrides the default and accepts anything Express
+ * understands: a number of hops ("1"), a boolean ("true" / "false"), or
+ * a subnet list.
+ *
+ * The default is "one hop" on platforms that always terminate the
+ * connection behind a proxy (Vercel), and "off" everywhere else. With
+ * the proxy off, `req.ip` is the socket address, which is the correct
+ * client address for an app that is exposed directly.
+ */
+function resolveTrustProxySetting(): boolean | number | string {
+  const override = process.env.TRUST_PROXY?.trim();
+  if (override) {
+    if (override === 'true') return true;
+    if (override === 'false') return false;
+    const hops = Number(override);
+    if (!Number.isNaN(hops) && hops >= 0) return hops;
+    // Anything else (e.g. a subnet list) is passed through verbatim.
+    return override;
+  }
+  return process.env.VERCEL ? 1 : false;
+}
+
 interface AuthedRequest extends Request {
   authUser?: StoredUser;
   workspaceId?: string;
@@ -226,6 +251,21 @@ async function startServer(options: CreateAppOptions = {}): Promise<Express> {
   setAvatarStorage(await createAvatarStorage());
 
   const app = express();
+
+  // Express derives `req.ip` from the X-Forwarded-For header only when
+  // the proxy in front of the app is trusted. Behind a platform proxy
+  // (Vercel, nginx, Fly) that header is the only place the real client
+  // address appears — without this, `req.ip` is the proxy's own address
+  // and every visitor shares a single rate-limit bucket.
+  //
+  // The default of `1` means "trust exactly one hop", which is correct
+  // for a single reverse proxy: Express then reads the right-most
+  // X-Forwarded-For entry that the proxy itself added, so a
+  // client-supplied entry cannot be used to spoof the address.
+  // Self-hosted deployments without a proxy should leave this off, or
+  // set TRUST_PROXY explicitly.
+  app.set('trust proxy', resolveTrustProxySetting());
+
   app.use(express.json({ limit: '1mb' }));
 
   // Public health check
@@ -356,9 +396,9 @@ await recordAudit({
   // visible to anyone with the URL). Falls back to 404 so the frontend
   // can render initials.
   //
-  // Local-disk storage: stream the bytes from data/avatars/.
   // Vercel Blob storage: 302 to the public blob URL recorded at upload
   // time (Vercel's CDN serves it directly; no proxy needed).
+  // Database / local-disk storage: stream the bytes through this route.
   app.get('/api/auth/avatar/:userId', async (req, res) => {
     const record = await getUserAvatarRecord(req.params.userId);
     if (!record) {
@@ -369,6 +409,18 @@ await recordAudit({
     if (storage.isRemote()) {
       // Remote (Vercel Blob) — the stored URL is a public CDN link; 302 to it.
       res.redirect(record.url);
+      return;
+    }
+    // Backends that hold the bytes themselves (database) expose them
+    // through `read()`; the local-disk backend exposes a file path.
+    if (storage.read) {
+      const payload = await storage.read(record.pathname);
+      if (!payload) {
+        res.status(404).json({ error: 'No avatar set.' });
+        return;
+      }
+      res.type(payload.mime);
+      res.send(payload.bytes);
       return;
     }
     const filePath = resolveAvatarLocalPath(record.pathname);

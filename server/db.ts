@@ -1,4 +1,6 @@
 import { createClient, type Client, type InStatement } from '@libsql/client';
+import fs from 'node:fs';
+import path from 'node:path';
 
 // ---------------------------------------------------------------------------
 // Database connection + schema migration.
@@ -8,35 +10,89 @@ import { createClient, type Client, type InStatement } from '@libsql/client';
 //     libsql:// URL and TURSO_AUTH_TOKEN to the Turso write token.
 //     The client opens an HTTPS connection on every call (cheap; Turso is
 //     a libSQL server optimized for this).
-//   - Local (dev / tests): omit the env vars and pass `url: ':memory:'`
-//     for tests, or `url: 'file:./data/briefline.sqlite'` for a local
-//     SQLite file (used by the Docker / Fly.io / Railway recipes where
-//     a persistent volume is mounted).
+//   - Local (dev / self-hosted): omit the env vars and the app opens a
+//     SQLite file at ./data/briefline.sqlite. That file lives on the
+//     mounted volume in the Docker / Fly.io / Railway recipes, so it
+//     survives restarts.
 //
 // All migrations run on boot in a single batch; the `schema_version`
 // meta-table tracks which sets have been applied. Each migration is
-// appended as a new entry below — never edit an existing one.
+// appended as a new entry below — never edit an existing one, because
+// databases in the wild have already applied the version numbers.
+// See `COLUMN_REPAIRS` below for how we cope with databases that were
+// created against an older revision of this file.
 // ---------------------------------------------------------------------------
 
 export type Role = 'owner' | 'admin' | 'member';
 
-export const DATA_DIR = (() => {
-  // Only relevant for the local file mode; kept exported for symmetry
-  // with the legacy better-sqlite3 layout.
-  try {
-    // Use require to avoid an import cycle in this module.
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
-    return require('node:path').resolve(process.cwd(), 'data');
-  } catch {
-    return '';
-  }
-})();
+/**
+ * Absolute path to the runtime data directory (`<cwd>/data`).
+ *
+ * Holds the local SQLite database file and, for the local-disk avatar
+ * backend, uploaded avatars. On self-hosted deployments this is the
+ * directory you mount as a volume (`/app/data` in Docker / Fly.io).
+ */
+export const DATA_DIR = path.resolve(process.cwd(), 'data');
 
+/** Absolute path of the local SQLite database file. */
+export const LOCAL_DB_PATH = path.join(DATA_DIR, 'briefline.sqlite');
+
+/**
+ * True when the process runs on a runtime whose filesystem is ephemeral
+ * — Vercel functions and AWS Lambda recycle their container between idle
+ * periods, and the container's disk is discarded with it.
+ *
+ * On those platforms a local SQLite file is not a database: it is a
+ * cache that empties itself on the next cold start. A remote libSQL
+ * database (Turso) is mandatory there.
+ */
+export function isEphemeralRuntime(): boolean {
+  // Explicit override, so the check can be exercised in tests and
+  // forced on in environments we do not know about.
+  if (process.env.BRIEFLINE_REQUIRE_DB_URL === 'true') return true;
+  if (process.env.VERCEL) return true;
+  if (process.env.AWS_LAMBDA_FUNCTION_NAME || process.env.AWS_EXECUTION_ENV) return true;
+  return false;
+}
+
+/**
+ * Resolve the libSQL connection URL.
+ *
+ * Order of precedence:
+ *   1. `BRIEFLINE_DB_URL` — explicit override for any libSQL-compatible
+ *      URL. Used by the test suite so a stray database call can never
+ *      touch a developer's real data, and by operators who want to pin
+ *      the app to a specific database regardless of the other variables.
+ *   2. `TURSO_DATABASE_URL` — any libSQL-compatible URL (Turso, a local
+ *      libsql server, `file:...`). Required on serverless runtimes.
+ *   3. A local SQLite file at `./data/briefline.sqlite` — the
+ *      self-hosted default (Docker / Fly.io / Railway / bare Node). The
+ *      file sits on the mounted volume, so it survives restarts.
+ *
+ * Throws on ephemeral runtimes without a remote URL: serving an app
+ * whose database is wiped on the next cold start is far worse than
+ * failing loudly at boot, because every sign-up is silently discarded.
+ */
 export function resolveDatabaseUrl(): string {
+  const explicit = process.env.BRIEFLINE_DB_URL?.trim();
+  if (explicit) return explicit;
+
   const url = process.env.TURSO_DATABASE_URL?.trim();
   if (url) return url;
-  // Default to in-memory. Callers (mainly tests) override via openDatabase().
-  return ':memory:';
+
+  if (isEphemeralRuntime()) {
+    throw new Error(
+      'TURSO_DATABASE_URL is not set. This runtime has an ephemeral filesystem, so a ' +
+        'local SQLite file would be lost on every cold start. Point Briefline at a remote ' +
+        'libSQL database (`turso db create briefline` then `turso db tokens create briefline`) ' +
+        'and set TURSO_DATABASE_URL + TURSO_AUTH_TOKEN.'
+    );
+  }
+
+  // Self-hosted default. Create the directory up front so the very first
+  // write does not fail because the folder does not exist yet.
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+  return `file:${LOCAL_DB_PATH}`;
 }
 
 const MIGRATIONS: string[] = [
@@ -197,9 +253,86 @@ const MIGRATIONS: string[] = [
   `
   ALTER TABLE users ADD COLUMN avatar_url TEXT;
   `,
+  // v6 — user_avatars: database-backed avatar storage.
+  //   The default avatar backend writes the image bytes straight into the
+  //   database instead of onto the local disk. That matters on serverless
+  //   runtimes, where local disk is wiped on every cold start, and it
+  //   removes the need for a separate Vercel Blob store.
+  //   One row per user; the image is capped at 2 MB by the upload route.
+  `
+  CREATE TABLE IF NOT EXISTS user_avatars (
+    user_id    TEXT PRIMARY KEY,
+    mime_type  TEXT NOT NULL,
+    ext        TEXT NOT NULL,
+    bytes      BLOB NOT NULL,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+  );
+  `,
+  // v7 — rate_limit_buckets: shared rate-limit counters.
+  //   Used by the database-backed limiter that runs when Upstash Redis is
+  //   not configured. Serverless instances do not share memory, so the
+  //   counters have to live somewhere durable to be worth anything.
+  `
+  CREATE TABLE IF NOT EXISTS rate_limit_buckets (
+    bucket_key TEXT PRIMARY KEY,
+    count      INTEGER NOT NULL,
+    reset_at   INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_rate_limit_buckets_reset_at
+    ON rate_limit_buckets(reset_at);
+  `,
 ];
 
 let _db: Client | null = null;
+
+/**
+ * Column-level repairs.
+ *
+ * The migration runner tracks a single integer version, which is only
+ * safe as long as the DDL behind a given version never changes. The
+ * Turso rewrite of this file changed the DDL of v1/v4 without bumping
+ * the version numbers, so databases created before that rewrite claim to
+ * be at version 4 while actually carrying the legacy
+ * `users.avatar_ext` column and *no* `users.avatar_pathname`. The
+ * version runner skips v4 forever, so the column never appears and
+ * every avatar query fails with "no such column".
+ *
+ * These repairs close that gap. They are idempotent: SQLite has no
+ * `ADD COLUMN IF NOT EXISTS`, so each entry checks `PRAGMA table_info`
+ * first and only issues the DDL when the column is genuinely missing.
+ */
+const COLUMN_REPAIRS: ReadonlyArray<{ table: string; column: string; ddl: string }> = [
+  {
+    table: 'users',
+    column: 'avatar_pathname',
+    ddl: 'ALTER TABLE users ADD COLUMN avatar_pathname TEXT',
+  },
+  {
+    table: 'users',
+    column: 'avatar_url',
+    ddl: 'ALTER TABLE users ADD COLUMN avatar_url TEXT',
+  },
+];
+
+/**
+ * Add any columns that the version-numbered migrations failed to add.
+ *
+ * Runs after the migration loop so that a column introduced by a *newer*
+ * migration (e.g. v5's `avatar_url`) is added by the migration itself,
+ * and the repair only fills in the gaps left by drifted older versions.
+ */
+async function applyColumnRepairs(database: Client): Promise<void> {
+  for (const repair of COLUMN_REPAIRS) {
+    const info = await database.execute(`PRAGMA table_info(${repair.table})`);
+    // No rows means the table does not exist yet — the version loop
+    // above creates it, so there is nothing to repair.
+    if (info.rows.length === 0) continue;
+    const alreadyPresent = info.rows.some((row) => String(row.name) === repair.column);
+    if (alreadyPresent) continue;
+    await database.execute(repair.ddl);
+  }
+}
 
 async function applyMigrations(database: Client): Promise<void> {
   // Meta table for tracking applied migrations.
@@ -239,6 +372,10 @@ async function applyMigrations(database: Client): Promise<void> {
     });
     await database.batch(statements, 'write');
   }
+
+  // Fix up columns that the versioned migrations skipped because the
+  // database was created against an older revision of this file.
+  await applyColumnRepairs(database);
 }
 
 /** Open a database client. Pass `:memory:` for tests. */

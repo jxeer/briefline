@@ -20,16 +20,17 @@ The landing page hosts a sandbox parser so visitors can try the extractor withou
 - **Members + invites** — invite via single-use token URL with optional Admin role; public `/invite/:token` redemption page handles sign-up / sign-in / accept.
 - **Self-service account management** — change name, email, password; rename / delete workspace; delete account (with last-Owner safeguards).
 - **Scoped API tokens** — create long-lived bearer tokens (`read` / `write` / `dispatch` scopes) for CLI / CI / integrations; the workspace middleware enforces scopes per request.
-- **Avatars** — JSON data-URL upload, server-side storage at `data/avatars/<userid>.<ext>`, initials fallback.
+- **Avatars** — uploaded as a JSON data URL and stored in the database by default (so they survive serverless cold starts with no extra service); Vercel Blob and local disk are available as alternatives.
 - **Audit log** — every auth, profile, member, workspace, and dispatch event attributed to the actor's default workspace.
 - **Google OAuth** — opt-in via env vars; first-class sign-up / sign-in flow alongside password auth.
 - **Auth** — scrypt + salt password hashing, HMAC-signed 7-day session tokens, all workspace routes gated by `requireAuth`.
+- **Rate limiting** — per-IP budgets on sign-up, log-in and parsing. Backed by Upstash Redis when configured, otherwise by the database so the counters are shared across every serverless instance.
 
 ## Stack
 
-- **Server:** Node.js + Express, served via `tsx` in dev or `node server.ts` in production. Vite is mounted as middleware in dev for HMR; production serves the built `dist/`.
+- **Server:** Node.js + Express, served via `tsx` in dev or `node server.ts` in production. Vite is mounted as middleware in dev (from a separate `dev.ts` entry point so it never reaches the serverless bundle); production serves the built `dist/`.
 - **Frontend:** React 19 + Vite 8 + Tailwind v4 + lucide-react icons.
-- **Persistence:** SQLite database at `data/briefline.sqlite` via `better-sqlite3`. WAL mode + foreign keys enabled. Schema migrations are versioned in `server/db.ts` and run on boot. Multi-tenant (workspaces + members + roles).
+- **Persistence:** one SQLite-compatible database via `@libsql/client`. A remote Turso/libSQL server in production, or a local SQLite file at `./data/briefline.sqlite` for self-hosted setups. Schema migrations are versioned in `server/db.ts` and run on boot.
 - **AI:** `@google/genai` (Gemini `gemini-2.0-flash`).
 
 ## Prerequisites
@@ -47,6 +48,8 @@ npm run dev                # http://localhost:3000
 
 The first time you sign up a new account, Briefline seeds your workspace with three sample attendees (Maya Lin, David Park, Elena Rostova) and one demo meeting so the UI is immediately exercisable.
 
+Locally, nothing needs to be configured: the app creates `./data/briefline.sqlite` on first boot and keeps everything — accounts, workspaces, attendees, avatars — in that file. Point it somewhere else with `BRIEFLINE_DB_URL`, or at a Turso database with `TURSO_DATABASE_URL`.
+
 ## Scripts
 
 | Command            | What it does                                              |
@@ -61,12 +64,15 @@ The first time you sign up a new account, Briefline seeds your workspace with th
 
 ## Environment variables
 
-All variables are optional unless noted. Briefline auto-detects what's configured and falls back gracefully.
+All variables are optional unless noted. Briefline auto-detects what's configured and falls back gracefully — except for the database, where falling back silently would lose data (see [Persistence](#persistence)).
 
 | Variable           | Purpose                                                              |
 |--------------------|----------------------------------------------------------------------|
+| `TURSO_DATABASE_URL` | libSQL URL of the database. **Required on serverless runtimes** (Vercel, Lambda). On self-hosted setups, omit it and the app uses `./data/briefline.sqlite`. |
+| `TURSO_AUTH_TOKEN` | Write token for the Turso database. Required when the database is remote and private. |
+| `BRIEFLINE_DB_URL` | Explicit database override. Takes precedence over `TURSO_DATABASE_URL`. Any libSQL-compatible URL, including `:memory:`. |
+| `SESSION_SECRET`   | HMAC secret for session tokens. **Set this in production** so sessions survive restarts and instance recycles. Otherwise a random per-process value is used and every user is logged out whenever the process restarts. |
 | `GEMINI_API_KEY`   | Required only for AI parser mode. Rules mode ignores it.             |
-| `SESSION_SECRET`   | HMAC secret for session tokens. **Set this in production** so sessions survive restarts. Otherwise a random per-process value is used and all users get logged out on each deploy. |
 | `SMTP_HOST`        | SMTP server hostname for direct email dispatch.                      |
 | `SMTP_PORT`        | SMTP port (defaults to 587; uses implicit TLS if 465).               |
 | `SMTP_USER`        | SMTP username.                                                       |
@@ -77,35 +83,85 @@ All variables are optional unless noted. Briefline auto-detects what's configure
 | `APP_URL`          | Public URL where the app is hosted. Used for OAuth redirect URIs and self-referential links. |
 | `GOOGLE_CLIENT_ID` + `GOOGLE_CLIENT_SECRET` | When both are set, the auth modal surfaces a "Continue with Google" button. See the OAuth section below. |
 | `GOOGLE_REDIRECT_URI` | Defaults to `${APP_URL}/api/auth/oauth/google/callback`. Must match the Authorized redirect URI in your Google Cloud Console. |
+| `BLOB_READ_WRITE_TOKEN` | Vercel Blob token. Optional — avatars are stored in the database by default. Set it to move them to Vercel's CDN. |
+| `AVATAR_STORAGE`   | `db` (default), `blob` or `local`. See [Persistence](#persistence).  |
+| `UPSTASH_REDIS_REST_URL` + `UPSTASH_REDIS_REST_TOKEN` | Upstash Redis credentials. Optional — rate limiting uses the database when these are absent. |
+| `TRUST_PROXY`      | Express `trust proxy` setting. Defaults to `1` on Vercel and off elsewhere. Set it to the number of proxies in front of the app, or `true` / `false`. |
+| `BRIEFLINE_REQUIRE_DB_URL` | Set to `true` to make the app refuse to start without a remote database URL, even outside serverless runtimes. |
 | `DISABLE_HMR`      | Set to `true` to disable Vite HMR + file watching (useful in agentic edit loops). |
 
 When neither `SMTP_*` nor `RESEND_API_KEY` is set, `/api/deliver/email` still succeeds but returns `.eml` + `mailto:` payloads you can send from your mail client.
 
 ## API surface
 
-All routes under `/api/` are JSON. Workspace routes require `Authorization: Bearer <token>` from `/api/auth/login` or `/api/auth/signup`.
+All routes under `/api/` are JSON. Workspace routes require `Authorization: Bearer <token>` from `/api/auth/login` or `/api/auth/signup`. API tokens (`brfline_tk_…`) are accepted in the same header and are bound to a single workspace with `read` / `write` / `dispatch` scopes.
 
-| Method | Path                              | Auth | Purpose                                  |
-|--------|-----------------------------------|------|------------------------------------------|
-| GET    | `/api/health`                     | no   | Liveness probe.                          |
-| POST   | `/api/public/parse-preview`       | no   | Sandbox parser (rules mode only).        |
-| POST   | `/api/auth/signup`                | no   | Create account + return session token.   |
-| POST   | `/api/auth/login`                 | no   | Exchange credentials for session token.  |
-| GET    | `/api/auth/me`                    | yes  | Current user + email-config status.      |
-| POST   | `/api/parse-notes`                | yes  | Parse notes (`mode`: `ai` or `rules`).    |
-| GET    | `/api/meetings`                   | yes  | List saved drafts/dispatches.            |
-| POST   | `/api/meetings`                   | yes  | Create or update a meeting.              |
-| DELETE | `/api/meetings/:id`               | yes  | Delete a meeting.                        |
-| GET    | `/api/attendees`                  | yes  | List team directory.                     |
-| POST   | `/api/attendees`                  | yes  | Add a directory entry.                   |
-| DELETE | `/api/attendees/:id`              | yes  | Remove a directory entry.                |
-| GET    | `/api/slack-channels`             | yes  | List saved Slack webhook destinations.   |
-| POST   | `/api/slack-channels`             | yes  | Save a Slack webhook URL.                |
-| DELETE | `/api/slack-channels/:id`         | yes  | Remove a Slack destination.              |
-| POST   | `/api/deliver/slack-preview`      | yes  | Build Slack Block Kit payload (no send). |
-| POST   | `/api/deliver/slack`              | yes  | Dispatch Block Kit to a webhook.         |
-| POST   | `/api/deliver/email`              | yes  | Send / prepare per-recipient emails.     |
-| GET    | `/api/delivery-logs`              | yes  | Audit log of all dispatches.             |
+### Public
+
+| Method | Path                              | Purpose                                  |
+|--------|-----------------------------------|------------------------------------------|
+| GET    | `/api/health`                     | Liveness probe.                          |
+| POST   | `/api/public/parse-preview`       | Sandbox parser (rules mode only).        |
+| GET    | `/api/auth/oauth/providers`       | Which third-party sign-in providers are configured. |
+| GET    | `/api/invites/:token`             | Public preview of an invite.             |
+
+### Authentication
+
+| Method | Path                              | Purpose                                  |
+|--------|-----------------------------------|------------------------------------------|
+| POST   | `/api/auth/signup`                | Create account + return session token.   |
+| POST   | `/api/auth/login`                 | Exchange credentials for session token.  |
+| GET    | `/api/auth/me`                    | Current user + email-config status.      |
+| PATCH  | `/api/auth/me`                    | Update own name / email.                 |
+| DELETE | `/api/auth/me`                    | Delete own account.                      |
+| POST   | `/api/auth/change-password`       | Change own password.                     |
+| POST   | `/api/auth/avatar`                | Upload an avatar (JSON data URL).        |
+| DELETE | `/api/auth/avatar`                | Remove own avatar.                       |
+| GET    | `/api/auth/avatar/:userId`        | Fetch an avatar.                         |
+| GET    | `/api/auth/oauth/google/start`    | Begin the Google OAuth flow.             |
+| GET    | `/api/auth/oauth/google/callback` | Google OAuth callback.                   |
+
+### Workspaces, members and invites
+
+| Method | Path                                    | Purpose                                |
+|--------|-----------------------------------------|----------------------------------------|
+| GET    | `/api/workspaces`                       | Every workspace the caller belongs to. |
+| POST   | `/api/workspaces`                       | Create a workspace.                     |
+| PATCH  | `/api/workspaces/:id`                   | Rename a workspace.                     |
+| DELETE | `/api/workspaces/:id`                   | Delete a workspace and its data.        |
+| GET    | `/api/workspaces/:id/members`           | List members and roles.                 |
+| PATCH  | `/api/workspaces/:id/members/:userId`   | Change a member's role.                 |
+| DELETE | `/api/workspaces/:id/members/:userId`   | Remove a member.                        |
+| POST   | `/api/workspaces/:id/invites`           | Create an invite link.                  |
+| POST   | `/api/invites/:token/redeem`            | Accept an invite.                       |
+| GET    | `/api/workspaces/:id/audit-log`         | Paginated audit log.                    |
+
+### API tokens
+
+| Method | Path                                | Purpose                            |
+|--------|-------------------------------------|------------------------------------|
+| POST   | `/api/workspaces/:id/api-tokens`    | Create a scoped token (shown once). |
+| GET    | `/api/workspaces/:id/api-tokens`    | List tokens (never the plaintext).  |
+| DELETE | `/api/workspaces/:id/api-tokens/:tokenId` | Revoke a token.               |
+
+### Notes, meetings and delivery
+
+| Method | Path                              | Purpose                                  |
+|--------|-----------------------------------|------------------------------------------|
+| POST   | `/api/parse-notes`                | Parse notes (`mode`: `ai` or `rules`).    |
+| GET    | `/api/meetings`                   | List saved drafts/dispatches.            |
+| POST   | `/api/meetings`                   | Create or update a meeting.              |
+| DELETE | `/api/meetings/:id`               | Delete a meeting.                        |
+| GET    | `/api/attendees`                  | List team directory.                     |
+| POST   | `/api/attendees`                  | Add a directory entry.                   |
+| DELETE | `/api/attendees/:id`              | Remove a directory entry.                |
+| GET    | `/api/slack-channels`             | List saved Slack webhook destinations.   |
+| POST   | `/api/slack-channels`             | Save a Slack webhook URL.                |
+| DELETE | `/api/slack-channels/:id`         | Remove a Slack destination.              |
+| POST   | `/api/deliver/slack-preview`      | Build Slack Block Kit payload (no send). |
+| POST   | `/api/deliver/slack`              | Dispatch Block Kit to a webhook.         |
+| POST   | `/api/deliver/email`              | Send / prepare per-recipient emails.     |
+| GET    | `/api/delivery-logs`              | Audit log of all dispatches.             |
 
 ## Production deployment
 
@@ -115,7 +171,7 @@ matches your platform; the codebase supports both out of the box.
 
 | Target | When to use it |
 |---|---|
-| **Vercel** | You want zero-config deploys with edge caching and per-request billing. Requires a Turso database + Vercel Blob + Upstash Redis (free tiers all available). |
+| **Vercel** | You want zero-config deploys with edge caching and per-request billing. Requires a Turso database — nothing else. |
 | **Fly.io** | You want a long-running VM with a persistent SQLite volume. Best free tier for hobby projects. |
 | **Railway / Render** | One-click deploy with persistent disk; same path as Fly.io. |
 | **Docker / bare Node** | Self-hosted. Mount a persistent volume for `./data`. |
@@ -130,23 +186,26 @@ matches your platform; the codebase supports both out of the box.
    ```
    Copy the `libsql://...` URL and the auth token.
 
-2. **Create a Vercel Blob store** — Vercel dashboard → Storage → Create → Blob → Read & Write token. Copy `BLOB_READ_WRITE_TOKEN`.
-
-3. **Create an Upstash Redis** — https://upstash.com → Create database (free tier, regional). Copy the REST URL and token.
-
-4. **Deploy to Vercel** —
+2. **Deploy to Vercel** —
    ```bash
    npm install -g vercel
    vercel link --project <project>
    vercel env add TURSO_DATABASE_URL --environment production,preview --sensitive   # paste libsql://...
    vercel env add TURSO_AUTH_TOKEN   --environment production,preview --sensitive   # paste the token
-   vercel env add BLOB_READ_WRITE_TOKEN --environment production,preview            # paste the Vercel Blob token
-   vercel env add UPSTASH_REDIS_REST_URL   --environment production,preview
-   vercel env add UPSTASH_REDIS_REST_TOKEN --environment production,preview
    vercel env add SESSION_SECRET --environment production,preview --sensitive      # $(openssl rand -hex 32)
    vercel env add APP_URL        --environment production,preview                  # https://<project>.vercel.app
    vercel deploy --prod
    ```
+   That is the whole required setup. Avatars are stored in the database and rate
+   limiting is backed by the same database, so no Blob store and no Redis are
+   needed. If you would rather use them, add `BLOB_READ_WRITE_TOKEN` (plus
+   `AVATAR_STORAGE=blob`) and `UPSTASH_REDIS_REST_URL` / `UPSTASH_REDIS_REST_TOKEN`.
+
+   > **The database is not optional on Vercel.** A serverless runtime has no
+   > persistent disk, so Briefline refuses to start without `TURSO_DATABASE_URL`
+   > rather than silently running on an empty database. If you see a `503` with
+   > "Briefline is not configured for production use", the variable is missing.
+
    The included `vercel.json` configures `api/index.ts` as the function entry point,
    rewrites `/api/*` to it, and serves everything else from the built `dist/` SPA
    (with an `index.html` fallback for client-side routes such as `/invite/:token`).
@@ -229,56 +288,37 @@ level. For multi-process / multi-replica deployments, point
 store layer is isolated in `server/store.ts` and works against any
 libSQL-compatible backend with no code changes.
 
-The included `Dockerfile` is a multi-stage build that produces a small production image. Build and run:
+## Persistence
 
-```bash
-docker build -t briefline .
-docker run --rm -p 3000:3000 \
-  -e SESSION_SECRET=$(openssl rand -hex 32) \
-  -e APP_URL=https://briefline.example.com \
-  -v $(pwd)/data:/app/data \
-  briefline
-```
+Briefline stores everything in one SQLite-compatible database. Which
+database it uses is decided by the environment, in this order:
 
-Mount `/app/data` to a host volume so SQLite + uploaded avatars survive container restarts.
+| Situation | Database | How |
+|---|---|---|
+| `BRIEFLINE_DB_URL` is set | Whatever that URL points at | Explicit override — wins over everything else. |
+| `TURSO_DATABASE_URL` is set | A remote libSQL server (Turso) | The recommended setup for serverless. |
+| Serverless runtime, no remote URL | **Refuses to start** | A local file would be wiped on the next cold start, so the app throws at boot instead of silently losing data. |
+| Everything else | `./data/briefline.sqlite` | The self-hosted default. The file lives on the volume you mount. |
 
-### docker-compose (local dev with Mailpit)
+The two important consequences:
 
-`docker-compose.yml` brings up the app alongside [Mailpit](https://github.com/axllent/mailpit) so you can actually exercise the `sent` email-dispatch path locally (no real SMTP required):
+- **Serverless deployments must set `TURSO_DATABASE_URL`.** Vercel and Lambda
+  recycle their container between idle periods, so anything on local disk
+  disappears with it. Without a remote database, Briefline now answers
+  `503` with the reason instead of quietly serving an empty database.
+- **Self-hosted deployments only need a volume.** Mount `/app/data` (Docker /
+  Fly.io) and the SQLite file, the avatars and the rate-limit counters all
+  survive restarts. No third-party account required.
 
-```bash
-docker compose up --build
-```
+Avatars follow the same rule. By default they are stored **in the database**
+(`user_avatars` table), so they survive cold starts with no extra service.
+Set `AVATAR_STORAGE=blob` (with `BLOB_READ_WRITE_TOKEN`) to use Vercel Blob
+instead, or `AVATAR_STORAGE=local` to write them to `./data/avatars`.
 
-- Briefline on `http://localhost:3000`
-- Mailpit web UI on `http://localhost:8025` (any "sent" emails land here)
-- Uncomment the `SMTP_*` lines in `docker-compose.yml` to actually wire Mailpit into Briefline (default: disabled — emails still fall through to `.eml` + `mailto:`)
-
-### Fly.io
-
-The included `fly.toml` is a working launch config:
-
-```bash
-fly launch --copy-config --no-deploy
-fly volumes create briefline_data --size 1
-fly secrets set SESSION_SECRET=$(openssl rand -hex 32) APP_URL=https://briefline.fly.dev
-fly deploy
-```
-
-The volume holds `/app/data` (SQLite + avatars) so the DB survives redeploys.
-
-### Railway / Render / generic PaaS
-
-Point at the `Dockerfile`, expose port `3000`, set `SESSION_SECRET` and `APP_URL` as env vars, and mount a persistent volume at `/app/data`.
-
-### Bare Node
-
-1. Build the frontend: `npm run build`.
-2. Set `NODE_ENV=production` and `SESSION_SECRET=<long random hex>`.
-3. Run `npm start`. The server listens on `0.0.0.0:PORT` (default `3000`) and serves `dist/` as static assets with SPA fallback to `index.html`.
-4. Behind a reverse proxy, terminate TLS there and forward to port `3000`.
-
-**Single-process caveat.** The SQLite store is safe under multi-process *reads* but writes serialize at the file-system level; for horizontal scale replace `data/briefline.sqlite` with a remote DB — the storage layer is isolated in `server/store.ts` and can be swapped without touching the routes.
+Rate limiting follows the same rule. With `UPSTASH_REDIS_REST_URL` +
+`UPSTASH_REDIS_REST_TOKEN` it uses a Redis sliding window; otherwise it uses
+the `rate_limit_buckets` table, so the counters are shared across every
+serverless instance rather than living in one instance's memory.
 
 ## OAuth (Google)
 
@@ -307,15 +347,17 @@ If the Google email matches an existing Briefline account, that user is signed i
 
 ```
 briefline/
-├── server.ts                # Express app, routes, Vite middleware, OAuth, scope guards
+├── server.ts                # Express app, routes, OAuth, scope guards
+├── dev.ts                   # Dev entry point (Vite middleware + Express)
+├── api/index.ts             # Vercel serverless entry point
 ├── server/
-│   ├── store.ts             # SQLite-backed persistence, password hashing, session tokens, audit log
-│   ├── db.ts                # better-sqlite3 connection + versioned migrations (v1..v4)
+│   ├── store.ts             # Persistence, password hashing, session tokens, audit log
+│   ├── db.ts                # libSQL connection + versioned migrations (v1..v7) + drift repair
 │   ├── parser.ts            # Rule-based + Gemini parser
 │   ├── delivery.ts          # Slack Block Kit, SMTP/Resend dispatch, .eml + mailto fallback
-│   ├── ratelimit.ts         # In-memory per-IP rate limiter
-│   ├── oauth.ts             # Google OAuth helpers (state, token exchange, profile fetch)
-│   └── paths.ts             # Avatar dir + size constants
+│   ├── ratelimit.ts         # Per-IP limiter (Upstash Redis, or database-backed)
+│   ├── blob.ts              # Avatar storage (database / Vercel Blob / local disk)
+│   └── oauth.ts             # Google OAuth helpers (state, token exchange, profile fetch)
 ├── src/
 │   ├── App.tsx              # View switcher (Landing ↔ Workspace ↔ Invite) + auth/OAuth hydration
 │   ├── components/
@@ -325,12 +367,13 @@ briefline/
 │   │   └── AuthModal.tsx    # Signup/login with optional Google button
 │   ├── assets/images/       # Hero + portrait avatars (bundled into dist/ at build time)
 │   └── types.ts             # Mirror of server types
-├── tests/                   # node:test suites (parser, auth, workspace, profile, members, tokens, oauth)
+├── tests/                   # node:test suites (parser, auth, workspace, profile, members,
+│                            #   tokens, oauth, persistence)
 ├── .github/workflows/ci.yml # Lint + test on push/PR; live Gemini test if secret is set
 ├── Dockerfile               # Multi-stage production image
 ├── docker-compose.yml       # App + Mailpit for local SMTP testing
 ├── fly.toml                 # Fly.io launch config (volume for SQLite + avatars)
 └── data/                    # Auto-created at runtime; gitignored
     ├── briefline.sqlite     # Main database (WAL + SHM alongside)
-    └── avatars/             # Uploaded avatar files
+    └── avatars/             # Uploaded avatars (AVATAR_STORAGE=local only)
 ```

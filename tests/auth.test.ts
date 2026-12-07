@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import type { AddressInfo } from 'node:net';
 import type { Server } from 'node:http';
 import { createApp } from '../server.ts';
+import { installStrictRateLimiter, installTestRateLimiter } from './helpers.ts';
 import {
   __resetRateLimiterForTesting,
   createInMemoryLimiter,
@@ -28,7 +29,7 @@ test.before(async () => {
   // Install an in-memory DB before any store function is called so the
   // singleton is in-memory for the entire suite.
   await setDatabase(openDatabase(':memory:'));
-  __resetRateLimiterForTesting();
+  installTestRateLimiter();
   const app = await createApp();
   await new Promise<void>((resolve) => {
     server = app.listen(0, '127.0.0.1', () => resolve());
@@ -154,9 +155,8 @@ test('login rejects wrong password with 401', async () => {
 });
 
 test('login rate limit caps at 10 attempts per 15 minutes', async () => {
-  // Swap in a deterministic in-memory limiter so the test exercises the
-  // 429 path without depending on Upstash Redis env vars.
-  setRateLimiterBackend((cfg) => createInMemoryLimiter(cfg));
+  // Swap in the real caps so the test exercises the 429 path.
+  installStrictRateLimiter();
   try {
     const email = uniqueEmail();
     await jsonRequest('/api/auth/signup', {
@@ -177,8 +177,8 @@ test('login rate limit caps at 10 attempts per 15 minutes', async () => {
     }
     assert.fail(`Expected a 429 after 10 attempts, last status was ${lastStatus} body=${lastBody}`);
   } finally {
-    setRateLimiterBackend(null);
-    __resetRateLimiterForTesting();
+    // Restore the suite-wide permissive cap for the remaining tests.
+    installTestRateLimiter();
   }
 });
 
