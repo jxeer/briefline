@@ -10,6 +10,7 @@ import {
   addSlackChannel,
   changeMemberRole,
   changeOwnPassword,
+  createApiToken,
   createInvite,
   createSessionToken,
   createUser,
@@ -21,25 +22,34 @@ import {
   findUserById,
   getInvitePreview,
   getMeeting,
+  getUserAvatarPath,
   getUserDefaultWorkspaceId,
   getWorkspaceMembership,
   listAttendees,
+  listApiTokens,
+  listAuditLog,
   listDeliveryLogs,
   listMeetings,
   listMembers,
   listSlackChannels,
   listWorkspacesForUser,
+  recordAudit,
   redeemInvite,
   removeAttendee,
   removeMember,
+  removeOwnAvatar,
   removeSlackChannel,
   renameWorkspace,
+  revokeApiToken,
   saveMeeting,
+  setOwnAvatar,
   toPublicUser,
   updateOwnProfile,
+  verifyApiToken,
   verifyPassword,
   verifySessionToken,
   type ActionItem,
+  type ApiTokenScope,
   type Role,
   type StoredUser,
 } from './server/store.ts';
@@ -62,6 +72,15 @@ const PARSE_LIMIT = rateLimit({ windowMs: 60 * 1000, max: 60, label: 'parse' });
 interface AuthedRequest extends Request {
   authUser?: StoredUser;
   workspaceId?: string;
+  // When authenticated via an API token, the token binding is also attached
+  // so route handlers can refuse unsafe operations (e.g. writing meetings
+  // with a read-only token, even if the workspace membership would allow it).
+  apiToken?: {
+    tokenId: string;
+    workspaceId: string;
+    userId: string;
+    scopes: ApiTokenScope[];
+  };
 }
 
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -73,7 +92,31 @@ function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): voi
     res.status(401).json({ error: 'Authentication required.' });
     return;
   }
-  const userId = verifySessionToken(match[1]);
+  const raw = match[1];
+
+  // API token (Phase D): tokens prefixed brfline_tk_ are verified against
+  // the api_tokens table. They are workspace-scoped, so the user-bound
+  // workspaceId is set from the token binding (no ?workspace= required).
+  if (raw.startsWith('brfline_tk_')) {
+    const binding = verifyApiToken(raw);
+    if (!binding) {
+      res.status(401).json({ error: 'API token expired or invalid.' });
+      return;
+    }
+    const user = findUserById(binding.userId);
+    if (!user) {
+      res.status(401).json({ error: 'Account not found.' });
+      return;
+    }
+    req.authUser = user;
+    req.workspaceId = binding.workspaceId;
+    req.apiToken = binding;
+    next();
+    return;
+  }
+
+  // Session token (default): HMAC-signed, 7-day TTL.
+  const userId = verifySessionToken(raw);
   if (!userId) {
     res.status(401).json({ error: 'Session expired or invalid. Please sign in again.' });
     return;
@@ -121,8 +164,18 @@ function resolveActiveWorkspace(
 }
 
 // Convenience middleware wrapper: calls resolveActiveWorkspace and stashes
-// the result on req.workspaceId for downstream handlers.
+// the result on req.workspaceId for downstream handlers. For API-token
+// authentication, the workspaceId was already set by requireAuth from
+// the token binding, so we skip the resolve step entirely.
 function withWorkspace(req: AuthedRequest, res: Response, next: NextFunction): void {
+  if (req.apiToken) {
+    if (!getWorkspaceMembership(req.authUser!.id, req.workspaceId!)) {
+      res.status(403).json({ error: 'API token is not a member of that workspace.' });
+      return;
+    }
+    next();
+    return;
+  }
   const bodyWorkspace =
     req.body && typeof req.body === 'object' && 'workspaceId' in req.body
       ? (req.body as { workspaceId?: unknown }).workspaceId
@@ -182,6 +235,12 @@ async function startServer(): Promise<Express> {
 
     const user = createUser({ name, email, workspaceName, password });
     const token = createSessionToken(user.id);
+    recordAudit({
+      workspaceId: getUserDefaultWorkspaceId(user.id),
+      actorUserId: user.id,
+      action: 'user.signup',
+      detail: { workspaceName },
+    });
     res.status(201).json({ user, token });
   });
 
@@ -201,6 +260,11 @@ async function startServer(): Promise<Express> {
     }
 
     const token = createSessionToken(user.id);
+    recordAudit({
+      workspaceId: getUserDefaultWorkspaceId(user.id),
+      actorUserId: user.id,
+      action: 'user.login',
+    });
     res.json({ user: toPublicUser(user), token });
   });
 
@@ -209,6 +273,57 @@ async function startServer(): Promise<Express> {
       user: toPublicUser(req.authUser!),
       emailConfig: isServerEmailConfigured(),
     });
+  });
+
+  // D.1 — avatar upload (JSON data URL). Multipart would need a new
+  // dependency; base64 in JSON keeps the surface tiny and is fine for
+  // small images (limit 2 MB after decode).
+  app.post('/api/auth/avatar', requireAuth, (req: AuthedRequest, res) => {
+    const dataUrl =
+      typeof req.body?.avatar === 'string' ? req.body.avatar : '';
+    if (!dataUrl) {
+      res.status(400).json({ error: 'Missing avatar (expected { avatar: "data:..." }).' });
+      return;
+    }
+    const result = setOwnAvatar(req.authUser!.id, dataUrl);
+    if (!result.ok) {
+      res.status(400).json({ error: result.error });
+      return;
+    }
+    recordAudit({
+      workspaceId: getUserDefaultWorkspaceId(req.authUser!.id),
+      actorUserId: req.authUser!.id,
+      action: 'user.avatar_update',
+    });
+    res.json({ url: result.url });
+  });
+
+  // Avatar removal (optional). Reverts to the initials fallback.
+  app.delete('/api/auth/avatar', requireAuth, (req: AuthedRequest, res) => {
+    removeOwnAvatar(req.authUser!.id);
+    recordAudit({
+      workspaceId: getUserDefaultWorkspaceId(req.authUser!.id),
+      actorUserId: req.authUser!.id,
+      action: 'user.avatar_remove',
+    });
+    res.json({ ok: true });
+  });
+
+  // D.1 — fetch an avatar by user id. No auth required (avatars are
+  // visible to anyone with the URL). Falls back to 404 so the frontend
+  // can render initials.
+  app.get('/api/auth/avatar/:userId', (req, res) => {
+    const found = getUserAvatarPath(req.params.userId);
+    if (!found) {
+      res.status(404).json({ error: 'No avatar set.' });
+      return;
+    }
+    if (!fs.existsSync(found.path)) {
+      res.status(404).json({ error: 'No avatar set.' });
+      return;
+    }
+    res.type(`image/${found.ext === 'jpg' ? 'jpeg' : found.ext}`);
+    res.sendFile(found.path);
   });
 
   // B.1 — update own profile (name + optional email change).
@@ -224,6 +339,15 @@ async function startServer(): Promise<Express> {
       res.status(400).json({ error: result.error });
       return;
     }
+    recordAudit({
+      workspaceId: getUserDefaultWorkspaceId(req.authUser!.id),
+      actorUserId: req.authUser!.id,
+      action: 'user.profile_update',
+      detail: {
+        nameChanged: typeof body.name === 'string',
+        emailChanged: typeof body.email === 'string',
+      },
+    });
     res.json({ user: result.user });
   });
 
@@ -241,6 +365,11 @@ async function startServer(): Promise<Express> {
       res.status(400).json({ error: result.error });
       return;
     }
+    recordAudit({
+      workspaceId: getUserDefaultWorkspaceId(req.authUser!.id),
+      actorUserId: req.authUser!.id,
+      action: 'user.password_change',
+    });
     res.json({ ok: true });
   });
 
@@ -255,6 +384,18 @@ async function startServer(): Promise<Express> {
       return;
     }
     const result = deleteOwnAccount(req.authUser!.id);
+    // The user is about to be deleted (and possibly some workspaces too).
+    // We attribute the event to the first workspace they were in before
+    // deletion so the entry remains visible to other Owners/Admins in
+    // the audit log. The actor_user_id stays as their id; on user
+    // deletion the column is preserved (no FK CASCADE).
+    const beforeWsId = getUserDefaultWorkspaceId(req.authUser!.id);
+    recordAudit({
+      workspaceId: beforeWsId,
+      actorUserId: req.authUser!.id,
+      action: 'user.delete_account',
+      detail: { deletedWorkspaces: result.deletedWorkspaces },
+    });
     res.json(result);
   });
 
@@ -278,6 +419,14 @@ async function startServer(): Promise<Express> {
       return;
     }
     res.status(201).json({ workspace: result });
+    recordAudit({
+      workspaceId: result.id,
+      actorUserId: req.authUser!.id,
+      action: 'workspace.create',
+      targetType: 'workspace',
+      targetId: result.id,
+      detail: { name: result.name },
+    });
   });
 
   // B.4 — rename a workspace (Owner or Admin).
@@ -289,6 +438,14 @@ async function startServer(): Promise<Express> {
       res.status(status).json({ error: result.error });
       return;
     }
+    recordAudit({
+      workspaceId: req.params.id,
+      actorUserId: req.authUser!.id,
+      action: 'workspace.rename',
+      targetType: 'workspace',
+      targetId: req.params.id,
+      detail: { name: result.name },
+    });
     res.json({ name: result.name });
   });
 
@@ -308,6 +465,13 @@ async function startServer(): Promise<Express> {
       res.status(status).json({ error: result.error });
       return;
     }
+    recordAudit({
+      workspaceId: req.params.id,
+      actorUserId: req.authUser!.id,
+      action: 'workspace.delete',
+      targetType: 'workspace',
+      targetId: req.params.id,
+    });
     res.json({ ok: true });
   });
 
@@ -332,6 +496,14 @@ async function startServer(): Promise<Express> {
       res.status(status).json({ error: result.error });
       return;
     }
+    recordAudit({
+      workspaceId: req.params.id,
+      actorUserId: req.authUser!.id,
+      action: 'member.invite_create',
+      targetType: 'invite',
+      targetId: result.invite.token,
+      detail: { invitedRole: result.invite.invitedRole },
+    });
     res.status(201).json({ invite: result.invite });
   });
 
@@ -355,6 +527,14 @@ async function startServer(): Promise<Express> {
         res.status(result.status).json({ error: result.error });
         return;
       }
+      recordAudit({
+        workspaceId: req.params.id,
+        actorUserId: req.authUser!.id,
+        action: 'member.role_change',
+        targetType: 'user',
+        targetId: req.params.userId,
+        detail: { newRole },
+      });
       res.json({ ok: true });
     }
   );
@@ -373,6 +553,13 @@ async function startServer(): Promise<Express> {
         res.status(result.status).json({ error: result.error });
         return;
       }
+      recordAudit({
+        workspaceId: req.params.id,
+        actorUserId: req.authUser!.id,
+        action: 'member.remove',
+        targetType: 'user',
+        targetId: req.params.userId,
+      });
       res.json({ ok: true });
     }
   );
@@ -394,8 +581,98 @@ async function startServer(): Promise<Express> {
       res.status(result.status).json({ error: result.error });
       return;
     }
+    recordAudit({
+      workspaceId: result.workspaceId,
+      actorUserId: req.authUser!.id,
+      action: 'member.invite_redeem',
+      targetType: 'workspace',
+      targetId: result.workspaceId,
+      detail: { role: result.role },
+    });
     res.json({ workspaceId: result.workspaceId, role: result.role });
   });
+
+  // D.4 — list audit log events for a workspace (Owner/Admin only).
+  app.get('/api/workspaces/:id/audit-log', requireAuth, (req: AuthedRequest, res) => {
+    const limit = Number(req.query.limit ?? 50);
+    const offset = Number(req.query.offset ?? 0);
+    const result = listAuditLog(req.params.id, req.authUser!.id, { limit, offset });
+    if ('error' in result) {
+      const status = result.error === 'Workspace not found.' ? 404 : 403;
+      res.status(status).json({ error: result.error });
+      return;
+    }
+    res.json(result);
+  });
+
+  // D.5 — create an API token (Owner/Admin). Returns the plaintext token
+  // ONCE; only its HMAC is persisted.
+  app.post('/api/workspaces/:id/api-tokens', requireAuth, (req: AuthedRequest, res) => {
+    const body = req.body || {};
+    const label = typeof body.label === 'string' ? body.label : '';
+    const scopes = Array.isArray(body.scopes)
+      ? (body.scopes.filter(
+          (s: unknown): s is ApiTokenScope =>
+            s === 'read' || s === 'write' || s === 'dispatch'
+        ))
+      : undefined;
+    const expiresAt =
+      typeof body.expiresAt === 'string' && body.expiresAt ? body.expiresAt : undefined;
+    const result = createApiToken(req.params.id, req.authUser!.id, {
+      label,
+      scopes,
+      expiresAt,
+    });
+    if ('error' in result) {
+      const status = result.error === 'Workspace not found.' ? 404 : 400;
+      res.status(status).json({ error: result.error });
+      return;
+    }
+    recordAudit({
+      workspaceId: req.params.id,
+      actorUserId: req.authUser!.id,
+      action: 'api_token.create',
+      targetType: 'api_token',
+      targetId: result.id,
+      detail: { label: result.label, scopes: result.scopes },
+    });
+    res.status(201).json({ token: result });
+  });
+
+  // D.6 — list API tokens (no plaintext shown).
+  app.get('/api/workspaces/:id/api-tokens', requireAuth, (req: AuthedRequest, res) => {
+    const result = listApiTokens(req.params.id, req.authUser!.id);
+    if ('error' in result) {
+      const status = result.error === 'Workspace not found.' ? 404 : 403;
+      res.status(status).json({ error: result.error });
+      return;
+    }
+    res.json({ tokens: result });
+  });
+
+  // D.7 — revoke an API token.
+  app.delete(
+    '/api/workspaces/:id/api-tokens/:tokenId',
+    requireAuth,
+    (req: AuthedRequest, res) => {
+      const result = revokeApiToken(req.params.id, req.params.tokenId, req.authUser!.id);
+      if (!result.ok) {
+        const status = result.error === 'Workspace not found.' ? 404
+          : result.error === 'Token not found.' ? 404
+          : 400;
+        res.status(status).json({ error: result.error });
+        return;
+      }
+      recordAudit({
+        workspaceId: req.params.id,
+        actorUserId: req.authUser!.id,
+        action: 'api_token.revoke',
+        targetType: 'api_token',
+        targetId: req.params.tokenId,
+      });
+      res.json({ ok: true });
+    }
+  );
 
   // Authenticated parsing route (supports 'ai' via Gemini or 'rules' deterministic parser)
   app.post('/api/parse-notes', requireAuth, withWorkspace, PARSE_LIMIT, async (req: AuthedRequest, res) => {

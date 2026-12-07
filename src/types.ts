@@ -37,6 +37,37 @@ export interface InvitePreview {
   status: 'active' | 'expired' | 'consumed';
 }
 
+export interface AuditEvent {
+  id: string;
+  workspaceId: string | null;
+  actorUserId: string | null;
+  action: string;
+  targetType: string;
+  targetId: string;
+  detail: Record<string, unknown>;
+  ip: string;
+  createdAt: string;
+}
+
+export type ApiTokenScope = 'read' | 'write' | 'dispatch';
+
+export interface ApiToken {
+  id: string;
+  workspaceId: string;
+  createdBy: string;
+  label: string;
+  scopes: ApiTokenScope[];
+  lastFour: string;
+  expiresAt: string | null;
+  lastUsedAt: string | null;
+  createdAt: string;
+}
+
+export interface CreatedApiToken extends ApiToken {
+  // Plaintext token is only present on creation. Never persisted.
+  token: string;
+}
+
 export interface Attendee {
   id: string;
   userId: string;

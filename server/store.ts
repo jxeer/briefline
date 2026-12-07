@@ -1176,3 +1176,370 @@ export function removeMember(
     .run(workspaceId, targetUserId);
   return { ok: true };
 }
+
+// ---------------------------------------------------------------------------
+// Phase D — avatar, audit log, API tokens.
+// ---------------------------------------------------------------------------
+
+import fs from 'node:fs';
+import { AVATAR_DIR, AVATAR_MAX_BYTES } from './paths.ts';
+
+// Strip a base64 data-URL prefix like "data:image/png;base64," and return
+// { mimeType, base64 } or null if the prefix is missing.
+function parseDataUrl(input: string): { mimeType: string; base64: string } | null {
+  const match = input.match(/^data:([^;]+);base64,(.+)$/);
+  if (!match) return null;
+  return { mimeType: match[1].toLowerCase(), base64: match[2] };
+}
+
+function mimeToExt(mime: string): string | null {
+  switch (mime) {
+    case 'image/png':
+      return 'png';
+    case 'image/jpeg':
+    case 'image/jpg':
+      return 'jpg';
+    case 'image/webp':
+      return 'webp';
+    case 'image/gif':
+      return 'gif';
+    default:
+      return null;
+  }
+}
+
+export function setOwnAvatar(
+  userId: string,
+  dataUrl: string
+): { ok: true; url: string } | { ok: false; error: string } {
+  const parsed = parseDataUrl(dataUrl);
+  if (!parsed) return { ok: false, error: 'Avatar must be a data: URL.' };
+  const ext = mimeToExt(parsed.mimeType);
+  if (!ext) {
+    return { ok: false, error: 'Avatar must be PNG, JPEG, WebP, or GIF.' };
+  }
+  const bytes = Buffer.from(parsed.base64, 'base64');
+  if (bytes.length === 0) return { ok: false, error: 'Avatar data is empty.' };
+  if (bytes.length > AVATAR_MAX_BYTES) {
+    return {
+      ok: false,
+      error: `Avatar exceeds ${Math.round(AVATAR_MAX_BYTES / 1024 / 1024)} MB limit.`,
+    };
+  }
+  fs.mkdirSync(AVATAR_DIR, { recursive: true });
+  fs.writeFileSync(`${AVATAR_DIR}/${userId}.${ext}`, bytes);
+  getDb().prepare('UPDATE users SET avatar_ext = ? WHERE id = ?').run(ext, userId);
+  return { ok: true, url: `/api/auth/avatar/${userId}` };
+}
+
+export function removeOwnAvatar(userId: string): void {
+  const row = getDb()
+    .prepare('SELECT avatar_ext FROM users WHERE id = ?')
+    .get(userId) as { avatar_ext: string | null } | undefined;
+  if (!row?.avatar_ext) return;
+  const file = `${AVATAR_DIR}/${userId}.${row.avatar_ext}`;
+  try {
+    fs.unlinkSync(file);
+  } catch {
+    // Ignore missing file — DB row is the source of truth.
+  }
+  getDb().prepare('UPDATE users SET avatar_ext = NULL WHERE id = ?').run(userId);
+}
+
+export function getUserAvatarPath(userId: string): { ext: string; path: string } | null {
+  const row = getDb()
+    .prepare('SELECT avatar_ext FROM users WHERE id = ?')
+    .get(userId) as { avatar_ext: string | null } | undefined;
+  if (!row?.avatar_ext) return null;
+  return {
+    ext: row.avatar_ext,
+    path: `${AVATAR_DIR}/${userId}.${row.avatar_ext}`,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Audit log
+// ---------------------------------------------------------------------------
+
+export interface AuditEvent {
+  id: string;
+  workspaceId: string | null;
+  actorUserId: string | null;
+  action: string;
+  targetType: string;
+  targetId: string;
+  detail: Record<string, unknown>;
+  ip: string;
+  createdAt: string;
+}
+
+export function recordAudit(input: {
+  workspaceId?: string | null;
+  actorUserId?: string | null;
+  action: string;
+  targetType?: string;
+  targetId?: string;
+  detail?: Record<string, unknown>;
+  ip?: string;
+}): void {
+  getDb()
+    .prepare(
+      `INSERT INTO audit_log
+        (id, workspace_id, actor_user_id, action, target_type, target_id, detail_json, ip, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    )
+    .run(
+      `aud_${crypto.randomUUID().slice(0, 12)}`,
+      input.workspaceId ?? null,
+      input.actorUserId ?? null,
+      input.action,
+      input.targetType ?? '',
+      input.targetId ?? '',
+      JSON.stringify(input.detail ?? {}),
+      input.ip ?? '',
+      new Date().toISOString()
+    );
+}
+
+export function listAuditLog(
+  workspaceId: string,
+  actorUserId: string,
+  opts: { limit?: number; offset?: number } = {}
+): { events: AuditEvent[]; total: number } | { error: string } {
+  const role = getWorkspaceMembership(actorUserId, workspaceId)?.role;
+  if (!role) return { error: 'Workspace not found.' };
+  if (role !== 'owner' && role !== 'admin') {
+    return { error: 'Only Owners or Admins can view the audit log.' };
+  }
+  const limit = Math.min(Math.max(opts.limit ?? 50, 1), 200);
+  const offset = Math.max(opts.offset ?? 0, 0);
+  const db = getDb();
+  const rows = db
+    .prepare(
+      `SELECT id, workspace_id, actor_user_id, action, target_type, target_id,
+              detail_json, ip, created_at
+         FROM audit_log
+        WHERE workspace_id = ?
+        ORDER BY created_at DESC
+        LIMIT ? OFFSET ?`
+    )
+    .all(workspaceId, limit, offset) as Array<{
+      id: string;
+      workspace_id: string | null;
+      actor_user_id: string | null;
+      action: string;
+      target_type: string;
+      target_id: string;
+      detail_json: string;
+      ip: string;
+      created_at: string;
+    }>;
+  const total = (
+    db
+      .prepare('SELECT COUNT(*) AS n FROM audit_log WHERE workspace_id = ?')
+      .get(workspaceId) as { n: number }
+  ).n;
+  return {
+    events: rows.map((row) => ({
+      id: row.id,
+      workspaceId: row.workspace_id,
+      actorUserId: row.actor_user_id,
+      action: row.action,
+      targetType: row.target_type,
+      targetId: row.target_id,
+      detail: JSON.parse(row.detail_json || '{}') as Record<string, unknown>,
+      ip: row.ip,
+      createdAt: row.created_at,
+    })),
+    total,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// API tokens
+// ---------------------------------------------------------------------------
+
+const API_TOKEN_PREFIX = 'brfline_tk_';
+const API_TOKEN_SCOPES = ['read', 'write', 'dispatch'] as const;
+export type ApiTokenScope = (typeof API_TOKEN_SCOPES)[number];
+
+export interface ApiTokenRecord {
+  id: string;
+  workspaceId: string;
+  createdBy: string;
+  label: string;
+  scopes: ApiTokenScope[];
+  lastFour: string;
+  expiresAt: string | null;
+  lastUsedAt: string | null;
+  createdAt: string;
+}
+
+export interface CreatedApiToken extends ApiTokenRecord {
+  // The plaintext token is returned ONCE on creation. It is never stored
+  // — only the HMAC is persisted. Callers must surface it to the user
+  // immediately so they can save it.
+  token: string;
+}
+
+function hashToken(token: string): string {
+  return crypto.createHmac('sha256', SESSION_SECRET).update(token).digest('hex');
+}
+
+function rowToApiToken(row: Record<string, unknown>): ApiTokenRecord {
+  return {
+    id: row.id as string,
+    workspaceId: row.workspace_id as string,
+    createdBy: row.created_by as string,
+    label: row.label as string,
+    scopes: ((row.scopes as string) || '').split(',').filter(Boolean) as ApiTokenScope[],
+    lastFour: row.last_four as string,
+    expiresAt: (row.expires_at as string | null) ?? null,
+    lastUsedAt: (row.last_used_at as string | null) ?? null,
+    createdAt: row.created_at as string,
+  };
+}
+
+/**
+ * Create a new API token for the given workspace. Owner/Admin only.
+ * Returns the raw plaintext token ONCE; it is never persisted (only its
+ * HMAC). Subsequent calls list/revoke by id.
+ */
+export function createApiToken(
+  workspaceId: string,
+  actorUserId: string,
+  input: { label: string; scopes?: ApiTokenScope[]; expiresAt?: string | null }
+): CreatedApiToken | { error: string } {
+  const label = input.label.trim();
+  if (label.length < 1 || label.length > 80) {
+    return { error: 'Label must be 1–80 characters.' };
+  }
+  const role = getWorkspaceMembership(actorUserId, workspaceId)?.role;
+  if (!role) return { error: 'Workspace not found.' };
+  if (role !== 'owner' && role !== 'admin') {
+    return { error: 'Only Owners or Admins can create API tokens.' };
+  }
+  const requested: ApiTokenScope[] =
+    input.scopes && input.scopes.length > 0
+      ? input.scopes
+      : (['read', 'write', 'dispatch'] as ApiTokenScope[]);
+  const invalid = requested.filter((s) => !(API_TOKEN_SCOPES as readonly string[]).includes(s));
+  if (invalid.length > 0) {
+    return { error: `Invalid scope(s): ${invalid.join(', ')}` };
+  }
+  if (input.expiresAt && Number.isNaN(Date.parse(input.expiresAt))) {
+    return { error: 'expiresAt must be an ISO timestamp.' };
+  }
+  const random = crypto.randomBytes(32).toString('base64url');
+  const token = `${API_TOKEN_PREFIX}${random}`;
+  const tokenHash = hashToken(token);
+  const id = `atk_${crypto.randomUUID().slice(0, 12)}`;
+  const now = new Date().toISOString();
+  getDb()
+    .prepare(
+      `INSERT INTO api_tokens
+        (id, workspace_id, created_by, label, scopes, token_hash, last_four, expires_at, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    )
+    .run(
+      id,
+      workspaceId,
+      actorUserId,
+      label,
+      requested.join(','),
+      tokenHash,
+      token.slice(-4),
+      input.expiresAt ?? null,
+      now
+    );
+  return {
+    ...rowToApiToken({
+      id,
+      workspace_id: workspaceId,
+      created_by: actorUserId,
+      label,
+      scopes: requested.join(','),
+      last_four: token.slice(-4),
+      expires_at: input.expiresAt ?? null,
+      last_used_at: null,
+      created_at: now,
+    }),
+    token,
+  };
+}
+
+export function listApiTokens(
+  workspaceId: string,
+  actorUserId: string
+): ApiTokenRecord[] | { error: string } {
+  const role = getWorkspaceMembership(actorUserId, workspaceId)?.role;
+  if (!role) return { error: 'Workspace not found.' };
+  if (role !== 'owner' && role !== 'admin') {
+    return { error: 'Only Owners or Admins can list API tokens.' };
+  }
+  const rows = getDb()
+    .prepare(
+      `SELECT * FROM api_tokens WHERE workspace_id = ? ORDER BY created_at DESC`
+    )
+    .all(workspaceId) as Array<Record<string, unknown>>;
+  return rows.map(rowToApiToken);
+}
+
+export function revokeApiToken(
+  workspaceId: string,
+  tokenId: string,
+  actorUserId: string
+): { ok: true } | { ok: false; error: string } {
+  const role = getWorkspaceMembership(actorUserId, workspaceId)?.role;
+  if (!role) return { ok: false, error: 'Workspace not found.' };
+  if (role !== 'owner' && role !== 'admin') {
+    return { ok: false, error: 'Only Owners or Admins can revoke API tokens.' };
+  }
+  const info = getDb()
+    .prepare('DELETE FROM api_tokens WHERE id = ? AND workspace_id = ?')
+    .run(tokenId, workspaceId);
+  if (info.changes === 0) return { ok: false, error: 'Token not found.' };
+  return { ok: true };
+}
+
+/**
+ * Verify an API token (full plaintext) and return the binding identity.
+ * Returns null on any failure (unknown token, wrong signature, expired,
+ * bound workspace deleted). Updates last_used_at on success.
+ */
+export function verifyApiToken(
+  token: string
+): { tokenId: string; workspaceId: string; userId: string; scopes: ApiTokenScope[] } | null {
+  if (!token.startsWith(API_TOKEN_PREFIX)) return null;
+  const tokenHash = hashToken(token);
+  const row = getDb()
+    .prepare(
+      `SELECT id, workspace_id, created_by, scopes, expires_at
+         FROM api_tokens WHERE token_hash = ?`
+    )
+    .get(tokenHash) as
+    | {
+        id: string;
+        workspace_id: string;
+        created_by: string;
+        scopes: string;
+        expires_at: string | null;
+      }
+    | undefined;
+  if (!row) return null;
+  if (row.expires_at && new Date(row.expires_at).getTime() <= Date.now()) return null;
+  // Best-effort last-used update; failures here don't break auth.
+  try {
+    getDb()
+      .prepare('UPDATE api_tokens SET last_used_at = ? WHERE id = ?')
+      .run(new Date().toISOString(), row.id);
+  } catch {
+    // ignore
+  }
+  return {
+    tokenId: row.id,
+    workspaceId: row.workspace_id,
+    userId: row.created_by,
+    scopes: ((row.scopes as string) || '').split(',').filter(Boolean) as ApiTokenScope[],
+  };
+}

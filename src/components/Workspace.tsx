@@ -26,7 +26,11 @@ import {
 } from 'lucide-react';
 import type {
   ActionItem,
+  ApiToken,
+  ApiTokenScope,
   Attendee,
+  AuditEvent,
+  CreatedApiToken,
   DeliveryLog,
   MeetingFollowUp,
   ParserMode,
@@ -52,7 +56,15 @@ interface WorkspaceProps {
   onUserUpdated: (next: User) => void;
 }
 
-type WorkspaceTab = 'builder' | 'meetings' | 'team' | 'channels' | 'members' | 'settings';
+type WorkspaceTab =
+  | 'builder'
+  | 'meetings'
+  | 'team'
+  | 'channels'
+  | 'members'
+  | 'activity'
+  | 'tokens'
+  | 'settings';
 type DeliveryTab = 'email' | 'slack' | 'both';
 
 const PRESET_MEETINGS: Array<{ label: string; title: string; notes: string }> = [
@@ -213,6 +225,26 @@ export function Workspace({
   const [memberBusyUserId, setMemberBusyUserId] = useState<string | null>(null);
   const [memberActionError, setMemberActionError] = useState('');
 
+  // Phase D — audit log, API tokens, avatar
+  const [auditEvents, setAuditEvents] = useState<AuditEvent[]>([]);
+  const [auditTotal, setAuditTotal] = useState(0);
+  const [auditBusy, setAuditBusy] = useState(false);
+  const [auditError, setAuditError] = useState('');
+  const [apiTokens, setApiTokens] = useState<ApiToken[]>([]);
+  const [newTokenLabel, setNewTokenLabel] = useState('');
+  const [newTokenScopes, setNewTokenScopes] = useState<ApiTokenScope[]>([
+    'read',
+    'write',
+    'dispatch',
+  ]);
+  const [newTokenExpiry, setNewTokenExpiry] = useState('');
+  const [tokenBusy, setTokenBusy] = useState(false);
+  const [tokenError, setTokenError] = useState('');
+  const [revealedToken, setRevealedToken] = useState<CreatedApiToken | null>(null);
+  const [avatarDataUrl, setAvatarDataUrl] = useState<string | null>(null);
+  const [avatarUploading, setAvatarUploading] = useState(false);
+  const [avatarError, setAvatarError] = useState('');
+
   const activeWorkspace = workspaces.find((w) => w.id === activeWorkspaceId);
   const role: WorkspaceRole | null = activeWorkspace?.role ?? null;
   const canManageWorkspace = role === 'owner' || role === 'admin';
@@ -311,6 +343,89 @@ export function Workspace({
       cancelled = true;
     };
   }, [activeTab, activeWorkspaceId, token, wsUrl]);
+
+  // Audit log fetcher — Owner/Admin only.
+  useEffect(() => {
+    if (activeTab !== 'activity') return;
+    let cancelled = false;
+    setAuditBusy(true);
+    setAuditError('');
+    (async () => {
+      try {
+        const r = await fetch(
+          wsUrl(`/api/workspaces/${activeWorkspaceId}/audit-log?limit=200`),
+          { headers: { Authorization: `Bearer ${token}` } }
+        );
+        if (cancelled) return;
+        if (!r.ok) {
+          setAuditError('Could not load audit log.');
+          return;
+        }
+        const data = (await r.json()) as {
+          events?: AuditEvent[];
+          total?: number;
+        };
+        setAuditEvents(data.events ?? []);
+        setAuditTotal(data.total ?? 0);
+      } catch {
+        if (!cancelled) setAuditError('Network error while loading audit log.');
+      } finally {
+        if (!cancelled) setAuditBusy(false);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [activeTab, activeWorkspaceId, token, wsUrl]);
+
+  // API tokens fetcher — Owner/Admin only.
+  useEffect(() => {
+    if (activeTab !== 'tokens') return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const r = await fetch(
+          wsUrl(`/api/workspaces/${activeWorkspaceId}/api-tokens`),
+          { headers: { Authorization: `Bearer ${token}` } }
+        );
+        if (cancelled) return;
+        if (!r.ok) return;
+        const data = (await r.json()) as { tokens?: ApiToken[] };
+        setApiTokens(data.tokens ?? []);
+      } catch {
+        // ignored
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [activeTab, activeWorkspaceId, token, wsUrl]);
+
+  // Load the user's avatar bytes (if any) once on mount. The bytes are kept
+  // in component state and rendered via a data: URL — no separate request
+  // per render.
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const r = await fetch(`/api/auth/avatar/${user.id}`);
+        if (cancelled || !r.ok) return;
+        const blob = await r.blob();
+        const reader = new FileReader();
+        reader.onload = () => {
+          if (!cancelled && typeof reader.result === 'string') {
+            setAvatarDataUrl(reader.result);
+          }
+        };
+        reader.readAsDataURL(blob);
+      } catch {
+        // No avatar — fall back to initials.
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [user.id]);
 
   // When the user switches workspaces, wipe per-workspace state so we don't
   // briefly flash the previous workspace's data while the new fetch lands.
@@ -764,6 +879,8 @@ export function Workspace({
     team: 'Team Directory',
     channels: 'Delivery Channels & Logs',
     members: 'Members & Invites',
+    activity: 'Workspace Activity',
+    tokens: 'API Tokens',
     settings: 'Account & Workspace Settings',
   };
 
@@ -788,14 +905,35 @@ export function Workspace({
           </div>
 
           <div className="p-3">
-            <div className="px-2.5 py-2 mb-2">
-              <div className="text-xs font-semibold text-neutral-900 truncate">
-                {user.name}
-              </div>
-              <div className="text-xs text-neutral-500 truncate">{user.email}</div>
-              <div className="text-[10px] font-mono uppercase text-neutral-400 mt-1 truncate">
-                {activeWorkspace?.name ?? user.workspaceName}
-                {role ? ` · ${role}` : ''}
+            <div className="px-2.5 py-2 mb-2 flex items-start gap-3">
+              {avatarDataUrl ? (
+                <img
+                  src={avatarDataUrl}
+                  alt={user.name}
+                  className="w-9 h-9 rounded-full object-cover border border-neutral-200 shrink-0"
+                />
+              ) : (
+                <div
+                  aria-hidden="true"
+                  className="w-9 h-9 rounded-full bg-[#1D4ED8]/10 border border-[#1D4ED8]/20 flex items-center justify-center text-xs font-bold text-[#1D4ED8] shrink-0"
+                >
+                  {user.name
+                    .split(/\s+/)
+                    .map((p) => p[0])
+                    .join('')
+                    .slice(0, 2)
+                    .toUpperCase()}
+                </div>
+              )}
+              <div className="flex-1 min-w-0">
+                <div className="text-xs font-semibold text-neutral-900 truncate">
+                  {user.name}
+                </div>
+                <div className="text-xs text-neutral-500 truncate">{user.email}</div>
+                <div className="text-[10px] font-mono uppercase text-neutral-400 mt-1 truncate">
+                  {activeWorkspace?.name ?? user.workspaceName}
+                  {role ? ` · ${role}` : ''}
+                </div>
               </div>
             </div>
 
@@ -880,6 +1018,43 @@ export function Workspace({
                   {members.length}
                 </span>
               </button>
+
+              {canManageWorkspace && (
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('activity')}
+                  className={`flex items-center justify-between gap-2.5 px-3 py-2 text-xs font-medium rounded-lg transition-colors whitespace-nowrap shrink-0 ${
+                    activeTab === 'activity'
+                      ? 'bg-[#1D4ED8]/10 text-[#1D4ED8]'
+                      : 'text-neutral-600 hover:bg-neutral-100 hover:text-neutral-900'
+                  }`}
+                >
+                  <span className="flex items-center gap-2.5">
+                    <History className="w-4 h-4 shrink-0" />
+                    <span>Activity</span>
+                  </span>
+                </button>
+              )}
+
+              {canManageWorkspace && (
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('tokens')}
+                  className={`flex items-center justify-between gap-2.5 px-3 py-2 text-xs font-medium rounded-lg transition-colors whitespace-nowrap shrink-0 ${
+                    activeTab === 'tokens'
+                      ? 'bg-[#1D4ED8]/10 text-[#1D4ED8]'
+                      : 'text-neutral-600 hover:bg-neutral-100 hover:text-neutral-900'
+                  }`}
+                >
+                  <span className="flex items-center gap-2.5">
+                    <Globe className="w-4 h-4 shrink-0" />
+                    <span>API Tokens</span>
+                  </span>
+                  <span className="font-mono text-xs tabular-nums opacity-75">
+                    {apiTokens.length}
+                  </span>
+                </button>
+              )}
 
               <button
                 type="button"
@@ -2304,9 +2479,447 @@ export function Workspace({
                 )}
               </section>
             </div>
-          ) : activeTab === 'settings' ? (
-            /* Account & Workspace Settings */
+          ) : activeTab === 'activity' ? (
+            /* Workspace Activity (audit log) */
             <div className="space-y-6">
+              <section className="bg-white border border-neutral-200 rounded-xl overflow-hidden">
+                <div className="px-6 py-4 border-b border-neutral-200 flex items-center justify-between">
+                  <div>
+                    <h3 className="font-display text-sm font-bold text-neutral-900">
+                      Workspace Activity
+                    </h3>
+                    <p className="text-xs text-neutral-500 mt-0.5">
+                      {auditTotal} event{auditTotal === 1 ? '' : 's'} recorded · newest first
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('activity')}
+                    className="text-xs font-medium text-neutral-600 hover:text-neutral-900"
+                  >
+                    Refresh
+                  </button>
+                </div>
+                {auditBusy ? (
+                  <div className="p-10 text-center text-sm text-neutral-500">Loading...</div>
+                ) : auditError ? (
+                  <div className="p-6 text-xs text-red-700 bg-red-50 border-t border-red-200">
+                    {auditError}
+                  </div>
+                ) : auditEvents.length === 0 ? (
+                  <div className="p-10 text-center text-sm text-neutral-500">
+                    No events recorded yet.
+                  </div>
+                ) : (
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left border-collapse">
+                      <thead>
+                        <tr className="border-b border-neutral-200 bg-neutral-50 text-xs font-medium text-neutral-500">
+                          <th className="py-2.5 px-5">When</th>
+                          <th className="py-2.5 px-4">Action</th>
+                          <th className="py-2.5 px-4">Actor</th>
+                          <th className="py-2.5 px-4">Detail</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-neutral-200 text-xs">
+                        {auditEvents.map((ev) => (
+                          <tr key={ev.id} className="hover:bg-neutral-50/70">
+                            <td className="py-3 px-5 font-mono text-neutral-600 tabular-nums whitespace-nowrap">
+                              {new Date(ev.createdAt).toLocaleString()}
+                            </td>
+                            <td className="py-3 px-4 font-mono text-neutral-900">
+                              {ev.action}
+                            </td>
+                            <td className="py-3 px-4 font-mono text-neutral-600">
+                              {ev.actorUserId ?? '—'}
+                            </td>
+                            <td className="py-3 px-4 text-neutral-700 font-mono">
+                              {Object.keys(ev.detail).length > 0
+                                ? JSON.stringify(ev.detail)
+                                : ev.targetType
+                                ? `${ev.targetType}:${ev.targetId}`
+                                : '—'}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </section>
+            </div>
+          ) : activeTab === 'tokens' ? (
+            /* API Tokens */
+            <div className="space-y-6">
+              <section className="bg-white border border-neutral-200 rounded-xl p-6 space-y-4">
+                <div>
+                  <h2 className="font-display text-base font-bold text-neutral-900">
+                    API Tokens
+                  </h2>
+                  <p className="text-xs text-neutral-500 mt-0.5">
+                    Long-lived bearer tokens for the Briefline API. Treat them like
+                    passwords — the plaintext is shown exactly once.
+                  </p>
+                </div>
+                <form
+                  onSubmit={async (e) => {
+                    e.preventDefault();
+                    setTokenBusy(true);
+                    setTokenError('');
+                    try {
+                      const body: Record<string, unknown> = {
+                        label: newTokenLabel,
+                        scopes: newTokenScopes,
+                      };
+                      if (newTokenExpiry) body.expiresAt = new Date(newTokenExpiry).toISOString();
+                      const r = await fetch(
+                        wsUrl(`/api/workspaces/${activeWorkspaceId}/api-tokens`),
+                        { method: 'POST', headers: authHeaders, body: JSON.stringify(body) }
+                      );
+                      const data = (await r.json()) as {
+                        token?: CreatedApiToken;
+                        error?: string;
+                      };
+                      if (!r.ok || !data.token) {
+                        setTokenError(data.error || 'Could not create token.');
+                        return;
+                      }
+                      setRevealedToken(data.token);
+                      setApiTokens((prev) => [
+                        {
+                          id: data.token!.id,
+                          workspaceId: data.token!.workspaceId,
+                          createdBy: data.token!.createdBy,
+                          label: data.token!.label,
+                          scopes: data.token!.scopes,
+                          lastFour: data.token!.lastFour,
+                          expiresAt: data.token!.expiresAt,
+                          lastUsedAt: data.token!.lastUsedAt,
+                          createdAt: data.token!.createdAt,
+                        },
+                        ...prev,
+                      ]);
+                      setNewTokenLabel('');
+                      setNewTokenExpiry('');
+                      setNewTokenScopes(['read', 'write', 'dispatch']);
+                    } catch {
+                      setTokenError('Network error while creating token.');
+                    } finally {
+                      setTokenBusy(false);
+                    }
+                  }}
+                  className="grid grid-cols-1 md:grid-cols-3 gap-3"
+                >
+                  <div>
+                    <label className="block text-xs font-medium text-neutral-700 mb-1">
+                      Label
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      value={newTokenLabel}
+                      onChange={(e) => setNewTokenLabel(e.target.value)}
+                      placeholder="e.g. CI bot"
+                      maxLength={80}
+                      className="w-full px-3 py-2 text-sm text-neutral-900 bg-white border border-neutral-300 rounded-lg focus:outline-none focus:border-[#1D4ED8]"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-neutral-700 mb-1">
+                      Expires (optional)
+                    </label>
+                    <input
+                      type="datetime-local"
+                      value={newTokenExpiry}
+                      onChange={(e) => setNewTokenExpiry(e.target.value)}
+                      className="w-full px-3 py-2 text-sm text-neutral-900 bg-white border border-neutral-300 rounded-lg focus:outline-none focus:border-[#1D4ED8]"
+                    />
+                  </div>
+                  <div className="md:col-span-1">
+                    <label className="block text-xs font-medium text-neutral-700 mb-1">
+                      Scopes
+                    </label>
+                    <div className="flex flex-wrap gap-2 pt-1">
+                      {(['read', 'write', 'dispatch'] as ApiTokenScope[]).map((s) => {
+                        const checked = newTokenScopes.includes(s);
+                        return (
+                          <label
+                            key={s}
+                            className="inline-flex items-center gap-1 text-xs font-mono"
+                          >
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={(e) => {
+                                if (e.target.checked) {
+                                  setNewTokenScopes((prev) =>
+                                    prev.includes(s) ? prev : [...prev, s]
+                                  );
+                                } else {
+                                  setNewTokenScopes((prev) => prev.filter((x) => x !== s));
+                                }
+                              }}
+                              className="rounded"
+                            />
+                            {s}
+                          </label>
+                        );
+                      })}
+                    </div>
+                  </div>
+                  {tokenError && (
+                    <p className="md:col-span-3 text-xs text-red-700 bg-red-50 border border-red-200 rounded-lg px-3 py-2">
+                      {tokenError}
+                    </p>
+                  )}
+                  <div className="md:col-span-3 flex justify-end">
+                    <button
+                      type="submit"
+                      disabled={tokenBusy || !newTokenLabel || newTokenScopes.length === 0}
+                      className="px-3.5 py-2 text-xs font-semibold text-white bg-[#1D4ED8] hover:bg-[#1E40AF] disabled:opacity-60 rounded-lg"
+                    >
+                      {tokenBusy ? 'Creating...' : 'Create Token'}
+                    </button>
+                  </div>
+                </form>
+              </section>
+
+              {revealedToken && (
+                <section className="bg-amber-50 border border-amber-200 rounded-xl p-6 space-y-3">
+                  <h2 className="font-display text-base font-bold text-amber-900">
+                    Save this token now
+                  </h2>
+                  <p className="text-xs text-amber-900/80">
+                    For security reasons the plaintext is shown exactly once. Copy it to a
+                    secure place — you can't retrieve it later.
+                  </p>
+                  <div className="flex items-center gap-2">
+                    <code className="flex-1 px-3 py-2 text-xs font-mono bg-white border border-amber-300 rounded-lg break-all">
+                      {revealedToken.token}
+                    </code>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void navigator.clipboard
+                          ?.writeText(revealedToken.token)
+                          .catch(() => undefined);
+                      }}
+                      className="px-2 py-1 text-xs font-medium bg-white border border-amber-300 rounded-md whitespace-nowrap"
+                    >
+                      Copy
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setRevealedToken(null)}
+                      className="px-2 py-1 text-xs font-medium text-amber-900"
+                    >
+                      I've saved it
+                    </button>
+                  </div>
+                </section>
+              )}
+
+              <section className="bg-white border border-neutral-200 rounded-xl overflow-hidden">
+                <div className="px-6 py-4 border-b border-neutral-200">
+                  <h3 className="font-display text-sm font-bold text-neutral-900">
+                    Existing Tokens ({apiTokens.length})
+                  </h3>
+                </div>
+                {apiTokens.length === 0 ? (
+                  <div className="p-10 text-center text-sm text-neutral-500">
+                    No tokens yet. Create one above.
+                  </div>
+                ) : (
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left border-collapse">
+                      <thead>
+                        <tr className="border-b border-neutral-200 bg-neutral-50 text-xs font-medium text-neutral-500">
+                          <th className="py-2.5 px-5">Label</th>
+                          <th className="py-2.5 px-4">Scopes</th>
+                          <th className="py-2.5 px-4">Last 4</th>
+                          <th className="py-2.5 px-4">Created</th>
+                          <th className="py-2.5 px-4">Expires</th>
+                          <th className="py-2.5 px-4">Last used</th>
+                          <th className="py-2.5 px-5 text-right">Actions</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-neutral-200 text-xs">
+                        {apiTokens.map((t) => (
+                          <tr key={t.id} className="hover:bg-neutral-50/70">
+                            <td className="py-3 px-5 font-semibold text-neutral-900">
+                              {t.label}
+                            </td>
+                            <td className="py-3 px-4 font-mono">
+                              {t.scopes.join(', ')}
+                            </td>
+                            <td className="py-3 px-4 font-mono text-neutral-600">
+                              ...{t.lastFour}
+                            </td>
+                            <td className="py-3 px-4 font-mono text-neutral-500 tabular-nums whitespace-nowrap">
+                              {new Date(t.createdAt).toLocaleDateString()}
+                            </td>
+                            <td className="py-3 px-4 font-mono text-neutral-500">
+                              {t.expiresAt
+                                ? new Date(t.expiresAt).toLocaleDateString()
+                                : 'never'}
+                            </td>
+                            <td className="py-3 px-4 font-mono text-neutral-500">
+                              {t.lastUsedAt
+                                ? new Date(t.lastUsedAt).toLocaleString()
+                                : 'never'}
+                            </td>
+                            <td className="py-3 px-5 text-right">
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  if (
+                                    !window.confirm(
+                                      `Revoke token "${t.label}"? Any client using it will be cut off immediately.`
+                                    )
+                                  ) {
+                                    return;
+                                  }
+                                  const r = await fetch(
+                                    wsUrl(
+                                      `/api/workspaces/${activeWorkspaceId}/api-tokens/${t.id}`
+                                    ),
+                                    { method: 'DELETE', headers: authHeaders }
+                                  );
+                                  if (r.ok) {
+                                    setApiTokens((prev) =>
+                                      prev.filter((x) => x.id !== t.id)
+                                    );
+                                  }
+                                }}
+                                className="text-xs font-medium text-neutral-500 hover:text-red-600"
+                              >
+                                Revoke
+                              </button>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </section>
+            </div>
+          ) : activeTab === 'settings' ? (
+             /* Account & Workspace Settings */
+            <div className="space-y-6">
+              {/* Avatar section */}
+              <section className="bg-white border border-neutral-200 rounded-xl p-6 space-y-4">
+                <div>
+                  <h2 className="font-display text-base font-bold text-neutral-900">
+                    Avatar
+                  </h2>
+                  <p className="text-xs text-neutral-500 mt-0.5">
+                    PNG, JPEG, WebP, or GIF. Max 2 MB. Falls back to your initials if
+                    unset.
+                  </p>
+                </div>
+                <div className="flex items-center gap-4">
+                  {avatarDataUrl ? (
+                    <img
+                      src={avatarDataUrl}
+                      alt={user.name}
+                      className="w-16 h-16 rounded-full object-cover border border-neutral-200"
+                    />
+                  ) : (
+                    <div
+                      aria-hidden="true"
+                      className="w-16 h-16 rounded-full bg-[#1D4ED8]/10 border border-[#1D4ED8]/20 flex items-center justify-center text-lg font-bold text-[#1D4ED8]"
+                    >
+                      {user.name
+                        .split(/\s+/)
+                        .map((p) => p[0])
+                        .join('')
+                        .slice(0, 2)
+                        .toUpperCase()}
+                    </div>
+                  )}
+                  <div className="flex flex-col gap-2">
+                    <label className="px-3 py-1.5 text-xs font-medium text-neutral-700 bg-white border border-neutral-300 rounded-md hover:bg-neutral-50 cursor-pointer inline-flex items-center gap-1.5">
+                      {avatarUploading ? 'Uploading...' : 'Upload New'}
+                      <input
+                        type="file"
+                        accept="image/png,image/jpeg,image/webp,image/gif"
+                        className="hidden"
+                        onChange={async (e) => {
+                          const file = e.target.files?.[0];
+                          e.target.value = '';
+                          if (!file) return;
+                          setAvatarUploading(true);
+                          setAvatarError('');
+                          try {
+                            const dataUrl: string = await new Promise(
+                              (resolve, reject) => {
+                                const r = new FileReader();
+                                r.onload = () =>
+                                  typeof r.result === 'string'
+                                    ? resolve(r.result)
+                                    : reject(new Error('read failure'));
+                                r.onerror = () => reject(r.error);
+                                r.readAsDataURL(file);
+                              }
+                            );
+                            const r = await fetch('/api/auth/avatar', {
+                              method: 'POST',
+                              headers: authHeaders,
+                              body: JSON.stringify({ avatar: dataUrl }),
+                            });
+                            const data = (await r.json()) as {
+                              url?: string;
+                              error?: string;
+                            };
+                            if (!r.ok || !data.url) {
+                              setAvatarError(data.error || 'Upload failed.');
+                              return;
+                            }
+                            // Re-fetch the avatar bytes so the sidebar/header update.
+                            const fresh = await fetch(data.url);
+                            if (fresh.ok) {
+                              const blob = await fresh.blob();
+                              const reader = new FileReader();
+                              reader.onload = () => {
+                                if (typeof reader.result === 'string') {
+                                  setAvatarDataUrl(reader.result);
+                                }
+                              };
+                              reader.readAsDataURL(blob);
+                            }
+                          } catch {
+                            setAvatarError('Could not read or upload the file.');
+                          } finally {
+                            setAvatarUploading(false);
+                          }
+                        }}
+                      />
+                    </label>
+                    {avatarDataUrl && (
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          const r = await fetch('/api/auth/avatar', {
+                            method: 'DELETE',
+                            headers: authHeaders,
+                          });
+                          if (r.ok) setAvatarDataUrl(null);
+                        }}
+                        className="px-3 py-1.5 text-xs font-medium text-neutral-600 bg-white border border-neutral-300 rounded-md hover:bg-neutral-50"
+                      >
+                        Remove
+                      </button>
+                    )}
+                  </div>
+                </div>
+                {avatarError && (
+                  <p className="text-xs text-red-700 bg-red-50 border border-red-200 rounded-lg px-3 py-2">
+                    {avatarError}
+                  </p>
+                )}
+              </section>
+
               {/* Profile section */}
               <section className="bg-white border border-neutral-200 rounded-xl p-6 space-y-4">
                 <div>

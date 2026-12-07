@@ -145,6 +145,31 @@ const MIGRATIONS: string[] = [
   CREATE INDEX IF NOT EXISTS idx_invites_workspace_created
     ON invites(workspace_id, created_at);
   `,
+  // v4 — avatar + API tokens (Phase D).
+  //   - users.avatar_ext: file extension for the uploaded avatar image
+  //     (NULL = use initials fallback)
+  //   - api_tokens: long-lived workspace-scoped bearer tokens for the CLI /
+  //     integrations story. The raw token is never stored — only its HMAC.
+  `
+  ALTER TABLE users ADD COLUMN avatar_ext TEXT;
+
+  CREATE TABLE IF NOT EXISTS api_tokens (
+    id            TEXT PRIMARY KEY,
+    workspace_id  TEXT NOT NULL,
+    created_by    TEXT NOT NULL,
+    label         TEXT NOT NULL,
+    scopes        TEXT NOT NULL DEFAULT 'read,write,dispatch',
+    token_hash    TEXT NOT NULL UNIQUE,
+    last_four     TEXT NOT NULL,
+    expires_at    TEXT,
+    last_used_at  TEXT,
+    created_at    TEXT NOT NULL,
+    FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE,
+    FOREIGN KEY (created_by)   REFERENCES users(id)      ON DELETE CASCADE
+  );
+  CREATE INDEX IF NOT EXISTS idx_api_tokens_workspace_created
+    ON api_tokens(workspace_id, created_at);
+  `,
 ];
 
 let _db: Database.Database | null = null;
