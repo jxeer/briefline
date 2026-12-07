@@ -318,8 +318,8 @@ async function startServer(options: CreateAppOptions = {}): Promise<Express> {
 
     const user = await createUser({ name, email, workspaceName, password });
     const token = await createSessionToken(user.id);
-await recordAudit({
-      workspaceId:await getUserDefaultWorkspaceId(user.id),
+    await recordAudit({
+      workspaceId: await getUserDefaultWorkspaceId(user.id),
       actorUserId: user.id,
       action: 'user.signup',
       detail: { workspaceName },
@@ -343,17 +343,17 @@ await recordAudit({
     }
 
     const token = await createSessionToken(user.id);
-await recordAudit({
-      workspaceId:await getUserDefaultWorkspaceId(user.id),
+    await recordAudit({
+      workspaceId: await getUserDefaultWorkspaceId(user.id),
       actorUserId: user.id,
       action: 'user.login',
     });
-    res.json({ user:await toPublicUser(user), token });
+    res.json({ user: await toPublicUser(user), token });
   });
 
   app.get('/api/auth/me', requireAuth, async (req: AuthedRequest, res) => {
     res.json({
-      user:await toPublicUser(req.authUser!),
+      user: await toPublicUser(req.authUser!),
       emailConfig: isServerEmailConfigured(),
     });
   });
@@ -373,8 +373,8 @@ await recordAudit({
       res.status(400).json({ error: result.error });
       return;
     }
-await recordAudit({
-      workspaceId:await getUserDefaultWorkspaceId(req.authUser!.id),
+    await recordAudit({
+      workspaceId: await getUserDefaultWorkspaceId(req.authUser!.id),
       actorUserId: req.authUser!.id,
       action: 'user.avatar_update',
     });
@@ -383,9 +383,9 @@ await recordAudit({
 
   // Avatar removal (optional). Reverts to the initials fallback.
   app.delete('/api/auth/avatar', requireAuth, async (req: AuthedRequest, res) => {
-await removeOwnAvatar(req.authUser!.id);
-await recordAudit({
-      workspaceId:await getUserDefaultWorkspaceId(req.authUser!.id),
+    await removeOwnAvatar(req.authUser!.id);
+    await recordAudit({
+      workspaceId: await getUserDefaultWorkspaceId(req.authUser!.id),
       actorUserId: req.authUser!.id,
       action: 'user.avatar_remove',
     });
@@ -446,8 +446,8 @@ await recordAudit({
       res.status(400).json({ error: result.error });
       return;
     }
-await recordAudit({
-      workspaceId:await getUserDefaultWorkspaceId(req.authUser!.id),
+    await recordAudit({
+      workspaceId: await getUserDefaultWorkspaceId(req.authUser!.id),
       actorUserId: req.authUser!.id,
       action: 'user.profile_update',
       detail: {
@@ -472,8 +472,8 @@ await recordAudit({
       res.status(400).json({ error: result.error });
       return;
     }
-await recordAudit({
-      workspaceId:await getUserDefaultWorkspaceId(req.authUser!.id),
+    await recordAudit({
+      workspaceId: await getUserDefaultWorkspaceId(req.authUser!.id),
       actorUserId: req.authUser!.id,
       action: 'user.password_change',
     });
@@ -497,7 +497,7 @@ await recordAudit({
     // the audit log. The actor_user_id stays as their id; on user
     // deletion the column is preserved (no FK CASCADE).
     const beforeWsId = await getUserDefaultWorkspaceId(req.authUser!.id);
-await recordAudit({
+    await recordAudit({
       workspaceId: beforeWsId,
       actorUserId: req.authUser!.id,
       action: 'user.delete_account',
@@ -550,8 +550,8 @@ await recordAudit({
       const isNew = !existing;
       const user = existing ??await findOrCreateOAuthUser(profile.email, profile.name);
       const token = await createSessionToken(user.id);
-await recordAudit({
-        workspaceId:await getUserDefaultWorkspaceId(user.id),
+      await recordAudit({
+        workspaceId: await getUserDefaultWorkspaceId(user.id),
         actorUserId: user.id,
         action: isNew ? 'user.oauth_signup' : 'user.oauth_login',
         detail: { provider: 'google' },
@@ -584,7 +584,7 @@ await recordAudit({
       return;
     }
     res.status(201).json({ workspace: result });
-await recordAudit({
+    await recordAudit({
       workspaceId: result.id,
       actorUserId: req.authUser!.id,
       action: 'workspace.create',
@@ -603,7 +603,7 @@ await recordAudit({
       res.status(status).json({ error: result.error });
       return;
     }
-await recordAudit({
+    await recordAudit({
       workspaceId: req.params.id,
       actorUserId: req.authUser!.id,
       action: 'workspace.rename',
@@ -630,7 +630,7 @@ await recordAudit({
       res.status(status).json({ error: result.error });
       return;
     }
-await recordAudit({
+    await recordAudit({
       workspaceId: req.params.id,
       actorUserId: req.authUser!.id,
       action: 'workspace.delete',
@@ -661,7 +661,7 @@ await recordAudit({
       res.status(status).json({ error: result.error });
       return;
     }
-await recordAudit({
+    await recordAudit({
       workspaceId: req.params.id,
       actorUserId: req.authUser!.id,
       action: 'member.invite_create',
@@ -693,7 +693,7 @@ await recordAudit({
         res.status(result.status).json({ error: result.error });
         return;
       }
-await recordAudit({
+      await recordAudit({
         workspaceId: req.params.id,
         actorUserId: req.authUser!.id,
         action: 'member.role_change',
@@ -720,7 +720,7 @@ await recordAudit({
         res.status(result.status).json({ error: result.error });
         return;
       }
-await recordAudit({
+      await recordAudit({
         workspaceId: req.params.id,
         actorUserId: req.authUser!.id,
         action: 'member.remove',
@@ -748,7 +748,7 @@ await recordAudit({
       res.status(result.status).json({ error: result.error });
       return;
     }
-await recordAudit({
+    await recordAudit({
       workspaceId: result.workspaceId,
       actorUserId: req.authUser!.id,
       action: 'member.invite_redeem',
@@ -795,7 +795,7 @@ await recordAudit({
       res.status(status).json({ error: result.error });
       return;
     }
-await recordAudit({
+    await recordAudit({
       workspaceId: req.params.id,
       actorUserId: req.authUser!.id,
       action: 'api_token.create',
@@ -831,7 +831,7 @@ await recordAudit({
         res.status(status).json({ error: result.error });
         return;
       }
-await recordAudit({
+      await recordAudit({
         workspaceId: req.params.id,
         actorUserId: req.authUser!.id,
         action: 'api_token.revoke',
@@ -872,7 +872,7 @@ await recordAudit({
 
   // Meetings CRUD
   app.get('/api/meetings', requireAuth, withWorkspace, requireScope('read'), async (req: AuthedRequest, res) => {
-    res.json({ meetings:await listMeetings(req.workspaceId!) });
+    res.json({ meetings: await listMeetings(req.workspaceId!) });
   });
 
   app.post('/api/meetings', requireAuth, withWorkspace, requireScope('write'), async (req: AuthedRequest, res) => {
@@ -925,7 +925,7 @@ await recordAudit({
 
   // Team directory CRUD
   app.get('/api/attendees', requireAuth, withWorkspace, requireScope('read'), async (req: AuthedRequest, res) => {
-    res.json({ attendees:await listAttendees(req.workspaceId!) });
+    res.json({ attendees: await listAttendees(req.workspaceId!) });
   });
 
   app.post('/api/attendees', requireAuth, withWorkspace, requireScope('write'), async (req: AuthedRequest, res) => {
@@ -964,7 +964,7 @@ await recordAudit({
 
   // Slack channels CRUD
   app.get('/api/slack-channels', requireAuth, withWorkspace, requireScope('read'), async (req: AuthedRequest, res) => {
-    res.json({ channels:await listSlackChannels(req.workspaceId!) });
+    res.json({ channels: await listSlackChannels(req.workspaceId!) });
   });
 
   app.post('/api/slack-channels', requireAuth, withWorkspace, requireScope('write'), async (req: AuthedRequest, res) => {
@@ -1067,7 +1067,7 @@ await recordAudit({
     if (result.ok && meetingId) {
       const mtg = await getMeeting(req.workspaceId!, meetingId);
       if (mtg) {
-await saveMeeting(req.workspaceId!, { ...mtg, status: 'dispatched' });
+        await saveMeeting(req.workspaceId!, { ...mtg, status: 'dispatched' });
       }
     }
 
@@ -1139,7 +1139,7 @@ await saveMeeting(req.workspaceId!, { ...mtg, status: 'dispatched' });
     if (aggregateStatus !== 'failed' && meetingId) {
       const mtg = await getMeeting(req.workspaceId!, meetingId);
       if (mtg) {
-await saveMeeting(req.workspaceId!, { ...mtg, status: 'dispatched' });
+        await saveMeeting(req.workspaceId!, { ...mtg, status: 'dispatched' });
       }
     }
 
@@ -1152,7 +1152,7 @@ await saveMeeting(req.workspaceId!, { ...mtg, status: 'dispatched' });
   });
 
   app.get('/api/delivery-logs', requireAuth, withWorkspace, requireScope('read'), async (req: AuthedRequest, res) => {
-    res.json({ logs:await listDeliveryLogs(req.workspaceId!) });
+    res.json({ logs: await listDeliveryLogs(req.workspaceId!) });
   });
 
   // Serve the built SPA (dist/) when running as a standalone server.

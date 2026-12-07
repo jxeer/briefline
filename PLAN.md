@@ -272,4 +272,49 @@ Optional, now that the fallbacks exist:
 - `UPSTASH_REDIS_REST_URL` + `UPSTASH_REDIS_REST_TOKEN` to move rate limiting
   from the database to a Redis sliding window.
 
+## Phase 7 — Code hygiene (P1, 2026-12-06)
+
+Follow-on cleanup from the Phase 6 audit. None of it changes behaviour; all of
+it removes a way for the build or the typecheck to fail later.
+
+- [x] **7.1 Move the build toolchain out of production dependencies** — `vite`,
+      `@vitejs/plugin-react` and `@tailwindcss/vite` were listed in
+      `dependencies`, so every production install (the Vercel function bundle,
+      the Docker runtime image) pulled in the whole front-end toolchain and its
+      native bindings. `@types/nodemailer` moved to `devDependencies` for the
+      same reason. Verified: a `npm ci --omit=dev` install now contains none of
+      them, and the only native module left is `@libsql/darwin-arm64` (needed
+      for the local-file database).
+- [x] **7.2 Fix the `server.ts` indentation regression** — the async migration
+      (commit `2ac82c2`) inserted `await` into statements and left 21 of them
+      flush against the left margin, with the matching `:await` spacing lost as
+      well. Re-indented to the enclosing block level and restored the spacing.
+      `server.ts` was the only file affected; the other `server/*` modules were
+      already clean.
+- [x] **7.3 Drop the `vite/client` type dependency** — the root `tsconfig.json`
+      listed `"types": ["vite/client"]`, which made every typecheck in the repo
+      require Vite to be installed. The Vercel function typechecks against a
+      production-only install, so the build logged
+      `error TS2688: Cannot find type definition file for 'vite/client'` on
+      every deploy (harmless, but noise that hides real errors). The handful of
+      declarations the project actually uses — `*.css` and asset module types,
+      and `import.meta.env` — now live in `src/vite-env.d.ts`, so the
+      typecheck is self-contained. The error is gone from the build log.
+- [x] **7.4 Drop the ignored `memory` setting from `vercel.json`** — Vercel
+      warns that `functions.*.memory` is ignored under Active CPU billing.
+- [x] **7.5 `vite.config.ts`: `__dirname` -> `import.meta.dirname`** — Vite 8
+      loads the config with the native ESM loader, where `__dirname` is not
+      defined, and warned about it on every build.
+
+Still open from the original P1 list, and from P2:
+
+- **No frontend tests.** `src/components/Workspace.tsx` is 3,517 lines and has
+  no coverage at all; the plan's Phase B.8 entry claims a "UI sanity test that
+  proves the Settings tab renders", and no such test exists.
+- **No automated coverage of the Slack delivery path** (`/api/deliver/slack`,
+  `/api/deliver/slack-preview`, `/api/slack-channels`) — a headline feature with
+  no tests.
+- `package.json` is still named `react-example`.
+- Both `bun.lock` and `package-lock.json` are committed; CI uses npm.
+
 
